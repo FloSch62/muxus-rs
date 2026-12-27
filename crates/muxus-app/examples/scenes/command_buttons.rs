@@ -75,7 +75,7 @@ impl Render for Chrome {
             top = top.child(
                 div()
                     .absolute()
-                    .left(px(1009.7))
+                    .left(px(1253.2))
                     .top(px(11.7))
                     .child(control.clone()),
             );
@@ -167,9 +167,12 @@ pub fn main() {
         let mut tabs = TabsState::with_pane("pane-1", IdGen::sequential());
         let mut ids = vec![connected_tab(&mut tabs, "web-01")];
         if scene == "multi-exec" {
-            let pane = tabs.active_pane_id.clone();
-            tabs.split(&pane, PaneDirection::Right);
-            ids.push(connected_tab(&mut tabs, "web-01"));
+            // The picture's window: web-01, and the same session beside it in the tab's
+            // split (Ctrl+Shift+Right), both in the folder the login leaves them in.
+            tabs.set_grouped(true);
+            let beside = connected_tab(&mut tabs, "web-01");
+            tabs.show_beside(&beside, PaneDirection::Right, Some(&ids[0]), None);
+            ids.push(beside);
         }
         // Connecting a host carries its color into the tab.
         for id in &ids {
@@ -177,6 +180,7 @@ pub fn main() {
                 id,
                 TabPatch {
                     color: Some(Some("#3b82f6".into())),
+                    terminal_cwd: (scene == "multi-exec").then(|| Some("/home/deploy".into())),
                     ..Default::default()
                 },
             );

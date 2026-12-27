@@ -95,7 +95,7 @@ pub fn toast_with_details(
         Some(shell) => shell.update(cx, |shell, cx| {
             shell.show_toast_with_details(status, message, details, cx)
         }),
-        None => eprintln!("{message}"),
+        None => muxus_os::console_error!("{message}"),
     }
 }
 
@@ -160,6 +160,8 @@ pub fn install(backend: &Backend, cx: &mut App) {
     );
     muxus_app::features::remote_desktop::init(cx);
     crate::ui::compare::install(backend, cx);
+    // A `git-diff:` path opens as a comparison in the editor's tab strip.
+    muxus_app::features::source_control::init(backend.clone(), cx);
     crate::ui::web_hosts::install(backend, cx);
     // Lab topologies in the containerlab viewer, in the same window processes as web pages.
     muxus_app::features::environments::viewer::install(

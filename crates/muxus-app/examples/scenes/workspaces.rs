@@ -29,17 +29,14 @@ use muxus_ui::gpui_kit::AppContext;
 pub fn main() {
     let scene = std::env::var("MUXUS_WORKSPACES_SCENE").unwrap_or_else(|_| "catalog".into());
     let env = demo_env("workspaces", |_| {});
-    // The other shots leave an autosaved "Workspace 1" behind first.
+    // The three workspaces of the picture; an idle window saves none of its own.
     seed_workspaces(
         &env.backend,
-        &[
-            &[("Workspace 1", &["web-01"][..])],
-            &[
-                ("Morning check", &["web-01", "web-02", "cache-01"][..]),
-                ("Fabric lab", &["lab-leaf-01", "lab-spine-01"][..]),
-                ("Incident 4821", &["db-01", "bastion"][..]),
-            ],
-        ],
+        &[&[
+            ("Morning check", &["web-01", "web-02", "cache-01"][..]),
+            ("Fabric lab", &["lab-leaf-01", "lab-spine-01"][..]),
+            ("Incident 4821", &["db-01", "bastion"][..]),
+        ]],
     );
     let backend = env.backend.clone();
     run_demo(&env, move |window, cx| {

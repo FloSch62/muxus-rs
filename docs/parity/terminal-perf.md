@@ -5,6 +5,13 @@ How fast a terminal tab takes output, against xterm.js 6.1 in the Electron build
 target: within 2× of xterm.js (`seq 1 2000000` in 2 s or less, a 50 MB `cat` in
 3 s or less) with frames still painting during the flood, and no feature loss.
 
+The engine is `rio-vt` since the port of 0.18: "Engine rio-vt" below has what was measured
+when it replaced `par-term-emu-core-rust`, both built from one tree. The sections from
+"Results" to "Back on the published engine (0.84)" are the record of the work on that earlier
+engine. What they say about the view, the output pump and `hack/perf.sh` still holds; what
+they say about the engine's insides (its grid, its cell, its parser) describes code that is no
+longer in the tree.
+
 ```bash
 # The emulator alone, per stream (no UI), release:
 CARGO_TARGET_DIR=target-release cargo run --release -p muxus-term --example throughput -- --runs 3
@@ -33,10 +40,10 @@ bookkeeping, what a tab runs).
 | 50 MB `cat` within 3 s | same | done | 1.06–1.65 s in the app, was 9.8 s |
 | Frames during a flood | xterm.js render debouncer | done | frame gaps while output flows: p95 22 ms (`seq`), 34 ms (`cat`); the longest output batch on the UI thread is under 1 ms (8 ms once) |
 | Idle CPU after a flood | xterm.js | done | below what `hack/perf.sh` can resolve (under 0.3% of a core over 3 s), one tab and ten tabs |
-| Memory | xterm.js `CircularList` of `BufferLine`s | partial | scrollback lines store their written cells only; a cell is 40 bytes (xterm.js: 12). Measured with `throughput <stream> --resize` (an emulator filled at 200×50 with 10 000 lines of scrollback, release, the resident memory it added): plain log 46.2 MB, colored log 57.8–57.9 MB, `ls -la` 28.8 MB, `seq` 5.5–5.6 MB. The vendored engine packed a cell into 32 bytes (19–20% less, see "Back on the published engine" below); upstream plans that change for a breaking release. Not taken, see below: 24 bytes and xterm.js's 12 |
+| Memory | xterm.js `CircularList` of `BufferLine`s | done | A cell is 8 bytes in the engine (xterm.js: 12). Rows are held at full width as they were written and packed once the terminal has rested (`Emulator::compact_scrollback`, called by the view). Measured with `throughput <stream> --resize` (an emulator filled at 200×50 with 10 000 lines of scrollback, release, the resident memory it added), as written and packed: plain log 17.7–17.9 and 2.6 MB, colored log 39.7–39.8 and 3.0–3.2 MB, `ls -la` 17.0–17.2 and 2.3–2.4 MB, `seq` 17.2–17.3 and 2.1–2.2 MB. See "Engine rio-vt" |
 | Engine benchmark | none | done | `crates/muxus-term/examples/throughput` |
 | Benchmark of the app | none | done | `hack/perf.sh`, now with the process's CPU per step |
-| Same behaviour as before | all of the above | done | the engine's 1890 tests plus 7 new ones (property tests against the per-character path), 285 + 2 terminal tests, and the final state after every benchmark stream is identical to the original engine's (the engine has 1998 tests now on 0.80.0, 1932 of them upstream's) |
+| Same behaviour as xterm.js | all of the above | done | `hack/term-oracle.mjs` over the corpus of `tests/it/engine_states.rs`: 90 of 103 cases read as in xterm.js, 88 of the 92 without a picture (the engine before: 56 of 102). 479 + 7 tests in `muxus-term`, 44 in the view. See "Engine rio-vt" |
 
 ## Results
 
@@ -177,44 +184,17 @@ frames), and feeding the emulator about half of the UI thread during `seq`.
   the CPU of a flood; the wall time is already the writer's.
 - **Opening tabs stalls frames** for 300–400 ms (nine local shells in
   `hack/perf.sh`), in `muxus-app`.
-- **Per-character parsing.** `vte` still decodes and dispatches every character;
-  the printable run is batched after it. Batching inside the parser needs a
-  `vte` fork.
-- **Row building per frame.** During a flood every visible row is rebuilt each
-  frame (1.4 ms). Reusing rows that only moved (the engine's scroll-aware damage,
-  `Grid::scroll_damage_since`) would make that proportional to the new lines.
-- **Cell size.** A cell is 40 bytes (xterm.js packs one into 12); compact
-  scrollback keeps short lines small, but full lines still cost 8 KB at 200
-  columns. The 40 come from the 8-byte pointer to the combining marks (which
-  sets the alignment), four 4-byte words (character, foreground, background,
-  underline color), 8 bytes of flags (attribute bits, underline style,
-  hyperlink id) and the width byte padded to 8. Moving the width into the
-  flags' padding gives 32 bytes, as the vendored engine did; upstream plans it
-  for a breaking release, as it removes the public `Cell::width` field. 24 bytes would take the combining marks, the underline
-  color and the hyperlink id out of line into one shared, reference-counted
-  record: rare per cell, but the write paths would clone it for every cell
-  written while a link or an underline color is set, and every user of
-  `CellFlags::hyperlink_id` (34 in the engine, the emulator's styling) and of
-  the underline color changes. 12 bytes is xterm.js's layout (the character
-  and its width in one word, colors and attributes in two, extended
-  attributes and combined characters in per-line maps), which reworks every
-  reader and writer of the grid. Both are left: the first saves a further
-  quarter for a broad, risky change to the write paths.
-- **Buffer reflow.** A resize now treats the scrollback and the screen as one
-  buffer, as xterm.js does (`src/grid/reflow.rs` in the engine), so it
-  costs in proportion to the scrollback: resizing a filled 200×50 emulator with
-  10 000 lines to 150 columns, or back, takes about 1 ms with plain log lines
-  and 7–14 ms with the colored log's wrapped lines (release,
-  `throughput --resize`), once per settled resize. Rows the reflow does not
-  touch move by pointer.
-- **Scrollback size changes** are done: `Grid::set_max_scrollback` drops the
-  oldest lines from the ring buffer in one drain.
-- Non-ASCII text (CJK, emoji) still takes the per-character path.
+- Four items stood here about the engine before rio-vt: parsing a character at a time, rows
+  built again for every frame, the 40-byte cell, and a reflow that costs in proportion to the
+  scrollback. "Engine rio-vt" answers them with numbers: the streams, the rows a write
+  changed, memory, and the resize.
 
 ## Attribution
 
-- par-term-emu-core (MIT, © 2025 Paul Robello): a crates.io dependency. The changes listed
-  above are upstream since 0.82.0.
+- rio-vt (MIT, © Raphael Amorim and the Rio contributors): the engine, a crates.io dependency
+  used as published.
+- par-term-emu-core (MIT, © 2025 Paul Robello) was the engine until the port of 0.18. The
+  changes listed above went upstream in its 0.82.0.
 
 ## Integration pass
 
@@ -357,6 +337,12 @@ DOOM-fire's stream at 72 MB/s on its own, `throughput` with a captured stream), 
 DOOM-fire below xterm.js; parsing off the UI thread would be the next step. kitty-doom is bound
 by the program and the pty.
 
+With rio-vt as the engine the kitty-doom row no longer holds: rio-vt answers the animation
+actions (`a=f`, `a=a`, `a=c`) with `EINVAL:unsupported action`, as xterm.js's image addon does,
+so kitty-doom shows its first frame only, as in the Electron build. The layers, the pump and
+the text runs are the view's and are as described. Neither program was run again on Windows
+for the new engine.
+
 ## Back on the published engine (0.84)
 
 Upstream took the patch series in `par-term-emu-core-rust` 0.82.0 (the throughput rework, the
@@ -375,120 +361,242 @@ both (`set_xterm_resize`, `set_codepoint_widths`). Two changes stayed local and 
 The emulator's tests and `cargo xtask ci` pass. Throughput was not compared run for run: the
 machine was loaded (load average 4–10) when `throughput --runs 3` ran.
 
-## Engine 0.98.0
+## Engine rio-vt
 
-`muxus-term` moved from 0.84.1 to 0.98.0, the newest release that builds with Rust 1.100.0
-(0.99.0 and later ask for 1.100.1) and the newest that keeps the terminal's speed and its
-resize (see "Why not 0.99.0 to 0.103.0" below). Nothing in `muxus-term` had to change: the API
-the emulator uses is as it was. Most of the fourteen releases in between work on the engine's
-multiplexer, streaming server and Python bindings, which Muxus does not build. What a tab can
-show:
+`muxus-term` runs on `rio-vt` (=0.6.0, the newest release on 2026-12-27; MIT), the terminal
+core of the Rio terminal, in place of `par-term-emu-core-rust` (=0.98.0 at the end). It is used
+as published: no patch, no fork, no copy in the tree. `src/engine.rs` with `engine/resize.rs`
+and `engine/images.rs` is the only code that names its types; what the engine lacks or does
+differently from xterm.js is built there, in the stream filter and in the emulator
+(`terminal.md`, "Emulator decisions" and "What still differs from xterm.js").
 
-- **DECSEL and DECSED** (`CSI ? Ps K`, `CSI ? Ps J`) leave cells protected with DECSCA alone,
-  as xterm.js does; 0.84.1 ran them as plain EL and ED (engine 0.93.0). Test
-  `selective_erase_keeps_protected_cells` (`tests/it/engine_write.rs`).
-- **kitty graphics:** a chunked transmission survives a command sent between its chunks, and
-  chunks of two images sent in turns no longer merge into one (0.92.0, 0.93.0).
-- XTVERSION (`CSI > q`) answers with the engine's version, so `par-term(0.98.0)`.
-- The engine's cell-border protocol (0.93.0, a draft) is off unless the embedder turns it on;
-  Muxus does not.
+Everything below was measured with both engines built from one tree (the new one behind a
+cargo feature, since removed with the old engine), release, through `Emulator` with the stream
+filter in front unless a column says "engine", on a 24-core machine that other builds kept
+busy (load 7 to 12), so times scatter and instruction counts do not.
 
-Checked beyond the tests (372 + 6 in `muxus-term`, 29 in the view): the emulator's state after
-the 91 short streams of `tests/it/engine_states.rs`, fed whole and byte by byte (pending wraps,
-DECSC/DECRC, the alternate screens, scroll regions, margins, tabs, REP, erases, wide and
-combining characters, SGR forms, reports, kitty keyboard, OSC 8, kitty/Sixel/iTerm2 images,
-resizes in every direction), and after a tenth of each benchmark stream with two resizes: every
-cell with its style and wrap flag, the cursor, modes, replies, events and image placements are
-the same on 0.84.1 and 0.98.0 but for the two differences above (selective erase, the XTVERSION
-text).
+### The six streams
 
 Instructions of one feed alone (`perf stat -e instructions:u`, a run with three feeds minus a
-run with one, halved; release builds of `throughput`):
+run with one, halved; `throughput`):
 
-| Stream | Engine 0.84.1 → 0.98.0 | Emulator 0.84.1 → 0.98.0 |
+| Stream | Engine 0.98.0 → rio-vt | Emulator 0.98.0 → rio-vt |
 |---|---|---|
-| `seq` | 5.02 → 5.07 G (+0.9%) | 5.04 → 5.08 G (+0.9%) |
-| `log` | 5.52 → 5.48 G (−0.7%) | 5.54 → 5.50 G (−0.7%) |
-| `ansi-log` | 6.85 → 6.84 G (−0.2%) | 8.66 → 8.64 G (−0.1%) |
-| `ls` | 2.57 → 2.56 G (−0.4%) | 2.79 → 2.78 G (−0.3%) |
-| `htop` | 1.78 → 1.75 G (−1.5%) | 2.64 → 2.61 G (−0.9%) |
-| `vim` | 2.19 → 2.18 G (−0.5%) | 2.80 → 2.80 G (−0.3%) |
+| `seq` | 5.07 → 1.67 G | 5.08 → 1.64 G (÷3.1) |
+| `log` | 5.48 → 0.96 G | 5.50 → 0.96 G (÷5.7) |
+| `ansi-log` | 6.84 → 2.64 G | 8.64 → 4.37 G (÷2.0) |
+| `ls` | 2.56 → 0.66 G | 2.78 → 0.86 G (÷3.2) |
+| `htop` | 1.75 → 0.71 G | 2.61 → 1.13 G (÷2.3) |
+| `vim` | 2.18 → 0.79 G | 2.80 → 1.48 G (÷1.9) |
 
-Every stream is within 1.5% of 0.84.1. Wall times were taken too, on a machine busy with other
-builds (load 11–15), and scatter more than the engines differ. `throughput <stream> --resize`
-(three runs a stream): a filled emulator holds 0.4–0.5 MB more whatever the stream (plain log
-45.9 → 46.3–46.4 MB, colored log 57.5 → 58.0–58.1 MB, `ls -la` 28.4–28.5 → 28.9–29.2 MB, `seq`
-5.0–5.2 → 5.5–5.7 MB); the settled resize to 150 columns and back costs the same (plain log
-1.1–1.2 / 0.5–0.6 ms → 0.8–1.4 / 0.3–0.7 ms, colored log 7.0–9.8 / 8.0–10.1 ms → 6.5–8.3 /
-9.4–12.9 ms).
+Wall time, `throughput --runs 5` (best of five), MB/s:
 
-### Why not 0.99.0 to 0.103.0
+| Stream | MB | Engine 0.98.0 → rio-vt | Emulator 0.98.0 → rio-vt |
+|---|---|---|---|
+| `seq` | 16.9 | 66.6 → 198.7 | 69.8 → 228.9 |
+| `log` | 52.4 | 120.5 → 702.1 | 113.1 → 618.0 |
+| `ansi-log` | 52.4 | 80.1 → 247.2 | 67.5 → 160.8 |
+| `ls` | 21.0 | 82.0 → 258.4 | 75.1 → 192.8 |
+| `htop` | 21.0 | 242.8 → 416.4 | 150.2 → 229.1 |
+| `vim` | 21.0 | 156.5 → 345.6 | 125.6 → 195.6 |
 
-0.103.0 was the newest release when this was done (2026-12-26). It compiles against the same
-`muxus-term` code, yet it is not taken, for two changes that `muxus-term` cannot undo from
-outside the engine:
+No stream is slower. On the colored and the full-screen streams the stream filter and the
+emulator's bookkeeping are now the larger share (`ansi-log`: 2.64 G in the engine, 4.37 G
+through the emulator).
 
-- **Throughput (from 0.99.0).** A line that scrolls off the screen is now copied with a
-  fallible allocation and the scrollback reserves its slot first (`copy_line_or_empty`,
-  `reserve_scrollback_slot` in `src/grid/scroll.rs` and `src/grid/mod.rs`), on every scrolled
-  line. Instructions of one feed, engine alone (G):
+### Memory of a full scrollback, and a resize
 
-  | Stream | 0.98.0 | 0.99.0 | 0.100.5 | 0.101.0 | 0.103.0 |
-  |---|---|---|---|---|---|
-  | `seq` | 5.07 | 5.49 (+8.5%) | 5.50 | 5.73 | 5.75 (+13.6%) |
-  | `log` | 5.48 | 6.50 (+18.7%) | 6.50 | 6.56 | 6.57 (+19.9%) |
-  | `ls` | 2.56 | 2.94 (+14.6%) | 2.94 | 2.98 | 2.98 (+16.1%) |
+`throughput <stream> --resize`, one stream per process, three runs each: the resident memory an
+emulator added once it was filled at 200×50 with 10 000 lines of scrollback (the default
+limit), and a settled resize to 150 columns and back. rio-vt holds the rows of the scrollback
+at full width, 8 bytes a cell, as they were written, and packs them when told to
+(`Emulator::compact_scrollback`, 256 rows a block, each block in well under a millisecond);
+the view tells it once a terminal has rested for the time after which the app stores the
+tab's snapshot plus a second, a block at a time with a pause after each, and a block is
+unpacked again by whoever reads one of its rows (drawing it, searching, copying, a resize).
 
-  All six streams on 0.103.0:
+| Stream | 0.98.0 | rio-vt as written | rio-vt packed (time to pack) |
+|---|---|---|---|
+| `seq` | 5.4–5.7 MB | 17.2–17.3 MB | 2.1–2.2 MB (8.5–9.9 ms) |
+| `log` | 46.4–46.5 MB | 17.7–17.9 MB | 2.6 MB (8.1–8.2 ms) |
+| `ansi-log` | 57.9–58.2 MB | 39.7–39.8 MB | 3.0–3.2 MB (9.6–14.4 ms) |
+| `ls` | 28.9–29.1 MB | 17.0–17.2 MB | 2.3–2.4 MB (9.0–9.5 ms) |
+| `htop` | 2.3–2.4 MB | 1.1–1.4 MB | nothing to pack |
+| `vim` | 2.7–2.9 MB | 2.5–2.7 MB | nothing to pack |
 
-  | Stream | Engine 0.98.0 → 0.103.0 | Emulator 0.98.0 → 0.103.0 |
-  |---|---|---|
-  | `seq` | 5.07 → 5.75 G (+13.6%) | 5.08 → 5.77 G (+13.5%) |
-  | `log` | 5.48 → 6.57 G (+19.9%) | 5.50 → 6.59 G (+19.8%) |
-  | `ansi-log` | 6.84 → 7.27 G (+6.2%) | 8.64 → 9.07 G (+4.9%) |
-  | `ls` | 2.56 → 2.98 G (+16.1%) | 2.78 → 3.20 G (+14.9%) |
-  | `htop` | 1.75 → 1.76 G (+0.3%) | 2.61 → 2.62 G (+0.2%) |
-  | `vim` | 2.18 → 2.23 G (+2.4%) | 2.80 → 2.85 G (+1.8%) |
+The one stream that holds more while it is written is `seq`, whose lines are a few characters
+long: the engine before stored a line's written cells only. Packed, every stream holds less.
 
-  The compiler is not the cause: 0.99.0 and later need Rust 1.100.1, and 0.98.0 built with
-  1.100.1 counts the same as with 1.100.0 to six digits.
-- **Resize (from 0.100.0).** With `set_xterm_resize` the engine now reflows the logical line
-  the cursor is on as well (xterm.js's `reflowCursorLine`, which is off in xterm.js and in
-  Muxus), with no switch to turn that off, and the cursor can leave its line: a prompt whose
-  text is wider than a narrower window wraps while the cursor stays on the first row, and
-  widening again puts the cursor on the line above the prompt; a cursor on the first row of a
-  wrapped command line moves one row up when the window widens. The test
-  `a_resize_leaves_the_line_the_cursor_is_on_to_the_program` holds xterm.js's behaviour and
-  fails from 0.100.0 on. It needs a switch upstream (the resize as it was up to 0.99.0).
+| Stream | Resize to 150 columns / back, 0.98.0 | rio-vt as written | rio-vt from packed |
+|---|---|---|---|
+| `seq` | 0.9–1.5 / 0.5–0.6 ms | 0.7–0.9 / 0.6–1.1 ms | 8.2–9.9 / 0.5–0.8 ms |
+| `log` | 0.9–1.1 / 0.5–0.9 ms | 0.5–0.7 / 0.4–0.5 ms | 6.8–8.8 / 0.5–0.9 ms |
+| `ansi-log` | 6.4–10.4 / 7.8–15.4 ms | 4.1–5.3 / 2.2–2.7 ms | 12.6–16.0 / 2.2–2.9 ms |
+| `ls` | 1.1–1.5 / 0.6–0.8 ms | 0.5–1.0 / 0.7–1.0 ms | 8.1–9.5 / 0.5–0.8 ms |
+| `htop`, `vim` | 0.1 ms or less | 0.2 ms or less | the same |
 
-What the newer releases would bring once both are solved, by `hack/term-oracle.mjs`: DECSC and
-DECRC with character sets, with nothing saved and with one slot per screen, IND/NEL/RI and
-CUU/CUD at the scroll region's edges, VT and FF as line feeds, unknown private CSI forms
-ignored, pending wraps ended by DECSTBM and DECOM, and conjoining jamo all read as in xterm.js
-there (twelve cases of the corpus that differ on 0.98.0), a synchronized update
-(`CSI ? 2026 h`) ends wherever its end marker is in a read and is given up after 1 s or 2 MiB
-(0.98.0 looks for the marker in the last 32 bytes of what it holds after each read, and holds
-output without a limit until it finds one), and REP, OSC and combining marks are bounded. To
-expect then: text is stored as written instead of NFC-composed (as in xterm.js;
-`a_combining_mark_after_the_last_column_joins_the_character_there` expects the composed form),
-DECRC restores a pending wrap (xterm does, xterm.js does not), and REP repeats at most one
-screenful.
+The first resize of a packed scrollback unpacks all of it (7 to 16 ms, once per settled
+resize); the rows stay unpacked until the terminal has rested again.
 
-### Comparing engine versions
+### What a frame costs the view
 
-`crates/muxus-term/tests/it/engine_states.rs` (ignored unless asked for) writes the emulator's
-state after each step of its corpus, and `hack/term-oracle.mjs` runs the same streams through
-the xterm.js build of the Muxus checkout and names the cases that read differently:
+`throughput --frames --chunk N`: after every write of N bytes, the rows of the 50-row screen
+the emulator names as changed (`Emulator::take_changed_rows`), the time to read the cells of
+those rows, and the time to read the whole screen. The engine before named no rows, so every
+write changed all 50.
 
-```bash
-MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
-node hack/term-oracle.mjs /tmp/states
-```
+| Stream, write size | Rows named, 0.98.0 → rio-vt | Reading them, µs | Reading the whole screen, µs |
+|---|---|---|---|
+| `seq`, 4096 | 50 → 50 | 82.1 → 63.0 | 79.7 → 60.6 |
+| `log`, 4096 | 50 → 50 | 168.7 → 146.0 | 159.8 → 142.6 |
+| `ansi-log`, 4096 | 50 → 50 | 185.1 → 147.2 | 178.6 → 146.1 |
+| `ls`, 4096 | 50 → 50 | 126.9 → 113.5 | 125.5 → 109.3 |
+| `htop`, 4096 | 50 → 21.6 | 212.7 → 85.0 | 78.1 → 53.6 |
+| `vim`, 4096 | 50 → 49.8 | 122.9 → 100.0 | 75.5 → 54.1 |
+| `htop`, 64 | 50 → 1.3 | 179.0 → 5.0 | 80.5 → 55.7 |
+| `vim`, 64 | 50 → 8.9 | 127.5 → 19.8 | 78.5 → 54.8 |
 
-On 0.98.0, 49 of the 91 cases read as in xterm.js (text, wrap flags and cursor; the eleven
-image cases run without the image addon, which needs a browser, so most of them differ). Diff
-`engine.txt` of two engine versions to see what a bump changes, and the oracle's lists to see
-in which direction. From a worktree, give the oracle the Muxus checkout as its second argument.
+A stream that scrolls changes every row, so nothing is saved there; a full-screen program that
+redraws a part of its screen, or an echo, is where the rows are. The view keeps the rows of
+its last frame and builds only the named ones again while nothing else that a row is drawn
+from has changed (the size, the theme and settings, the selection, the search, the links
+under the pointer, the scroll position, the blink phase, the focus). That it shows the same
+as building every row: the view test `the_rows_a_write_did_not_change_are_kept` holds every
+row of each frame against one built at that moment, and
+`the_rows_named_as_changed_are_all_that_changed` (`tests/it/engine_states.rs`) checks over the
+corpus and the six streams, fed in pieces of several sizes, that no row outside the named
+ones differs from what it was. During a synchronized update (`CSI ? 2026 h`) the view keeps
+showing the frame from before it, as xterm.js holds its renderer back, for a second at most.
+
+### The app
+
+`hack/perf.sh --binary <release app>` on Xvfb with software rendering, the two binaries by
+turns, nine runs of the old engine and eight of the new one (a ninth lost its X display to
+another build's):
+
+| | 0.98.0 | rio-vt |
+|---|---|---|
+| `seq 1 2000000`, wall | 2.94–4.98 s, median 4.37 | 3.28–5.44 s, median 4.50 |
+| 50 MB `cat`, wall | 4.54–7.25 s, median 5.41 | 1.59–2.43 s, median 1.90 |
+| Frames during `seq` / `cat` (three runs) | 25.0–28.0 / 29.0–32.0 a second | 25.8–28.0 / 24.5–32.0 a second |
+| Longest output batch on the UI thread, `seq` | 0.7–1.3 ms | 3.8–9.2 ms |
+| Longest output batch on the UI thread, `cat` | 0.4–1.9 ms | 0.1–0.9 ms |
+| Opening nine tabs, longest UI block | 26.5–117.3 ms, median 45.2 | 20.7–62.3 ms, median 31.7 |
+| Peak RSS during `seq` (three runs) | 251.4–258.9 MiB | 266.6–267.7 MiB |
+| RSS, one tab after `seq` and `cat` | 297.1–304.1 MiB | 267.8–271.3 MiB |
+| RSS, ten tabs | 280.8–306.7 MiB | 237.1–261.7 MiB |
+| CPU while idle, one tab (one core) | 1.8–2.9 % | 1.8–3.2 % |
+| CPU, ten idle tabs | 1.8–3.6 %, mean 2.6 | 2.1–3.2 %, mean 2.8 |
+
+`seq` is bound by `seq` itself and the pty, as before, so it does not move; the `cat` takes a
+third of the time. Two rows go the other way. The longest batch during `seq`: while the
+scrollback of a tab fills for the first time the engine grows its storage, and one batch
+takes 4 to 9 ms there (under a frame; frames a second are the same); once it is full, batches
+are 0.3–0.6 ms against 0.8–1.3 ms. And the peak during `seq` is 8 to 16 MiB higher, the
+full-width rows of the table above, until the terminal rests and they are packed; from then on
+the process holds some 30 MiB less with one tab and some 40 MiB less with ten. The CPU of
+ten idle tabs does not differ beyond what the sampling resolves (0.36 % a step).
+
+### Pictures
+
+The release app with each engine on Xvfb, dark theme, 2840×1760 device pixels at scale 2
+(cells of 8 × 19.5 px), the same bytes fed to both, compared with `hack/compare.py`:
+
+| Scene | Pixels that differ | Why |
+|---|---|---|
+| Prompt and colored `ls` | 0 | |
+| Full-screen program | 0 | |
+| Hyperlink | 0 | |
+| The picture of `kitty-graphics.png` | 0 | |
+| Wide, combining and emoji | 27 | The engine before dropped the Devanagari vowel sign U+0947; rio-vt keeps it, as xterm.js does |
+| Sixel | 11 415 | The text after the picture, see below |
+| iTerm2 | 11 781 | the same |
+| kitty | 75 831 | the same, and the caption beside a picture placed with `c=` and `r=` |
+| Picture scrolled half out | 7 334 | the same |
+| After a deletion | 108 765 | the same, and the engine before answered a delete with `OK`, which the demo shell shows as typed text; xterm.js's addon answers nothing, and neither does rio-vt |
+| Narrowed, widened again | 30 862 / 4 712 / 4 712 | the same; both rewrap the lines alike and keep the picture |
+
+The pictures themselves are drawn on the same pixels by both. What differs is where the text
+goes on after one: the engine before put the cursor on the row below the picture, one row
+further than xterm.js. Here the cursor stays on the last row the picture reaches into, in the
+picture's first column after a Sixel and in the first column after an iTerm2 or kitty picture,
+as the image addon leaves it (`ImageStorage.addImage`, `KittyGraphicsHandler`). With rows that
+are not whole pixels (19.5 px here, the usual case on a scaled display) the engine is given the
+cell rounded up to whole pixels and the emulator moves the cursor on to the row the addon's
+count gives (a 240×120 px picture: 7 rows of 19.5 px, 6 of 20).
+
+### What is built on rio-vt
+
+In `engine.rs` and its modules, the stream filter (`filter.rs`) and the emulator
+(`terminal.rs`):
+
+- **The resize of xterm.js** (`engine/resize.rs`): the line the cursor is on is left out of
+  the rewrap, a taller screen takes lines back from the scrollback and a shorter one drops
+  the rows below the cursor first, the viewport follows `ydisp`, and a map of where every line
+  went carries the failed-command marks, the running command and the current search match
+  through a rewrap. Text that xterm.js drops in some corners is kept.
+- **The saved cursor** as xterm.js keeps it (`savedY`, one per screen), `?1048`, and the
+  alternate screens `?47` and `?1047`, which the engine lacks.
+- **ED 2** scrolling the screen into the scrollback, **ED 0 and 1**, **CBT** at a cursor that
+  waits to wrap, **SU and DL** dropping the lines that leave the top where the engine would
+  keep them in the scrollback, reverse video (`?5`), DECNKM (`?66`).
+- **Answers** as xterm.js gives them in the Electron app: DA1, DA2, XTVERSION, DECRQSS, DECRQM
+  mode by mode, the cursor position, and who has the focus when a program turns the focus
+  reports on. The engine would answer as Rio.
+- **SGR 21** as a double underline, **SGR 53 and 55**: the engine keeps no overline, so the
+  emulator keeps it in a bit of the engine's style flags that the engine does not use (the
+  test `the_overline_bit_is_none_of_the_engines_flags` fails when a release takes the bit);
+  SGR 6 does not blink, as in xterm.js.
+- **Images** (`engine/images.rs`): the engine keeps where a picture is and hands its pixels
+  out once; the store with the addon's limit, the placements as the view paints them, kitty's
+  Unicode placeholders, and the rows a picture takes when a cell is not whole pixels.
+- **The rows a write changed** and whether a synchronized update is open, for the view.
+- Widths as Unicode 11 gives them: the engine's grapheme clustering (`?2027`) and its left
+  and right margins (`?69`) are never switched on and are reported as unknown.
+
+### A new release of rio-vt
+
+`rio-vt` is pinned to one version (`=0.6.0`) because its API is Rio's own internals: public
+fields of its grid, cursor, style table and graphics state, which a release may move. A new
+release is taken in `engine.rs` and its modules alone:
+
+1. Change the pin in `crates/muxus-term/Cargo.toml` and make `muxus-term` compile.
+2. Run its tests. They hold what is built on top (the overline bit, the image rows, the
+   resize, the answers).
+3. Write the states before and after and diff them, and ask the oracle in which direction a
+   difference goes:
+
+   ```bash
+   MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
+   node hack/term-oracle.mjs /tmp/states
+   ```
+
+   `tests/it/engine_states.rs` writes the emulator's state after each step of its corpus
+   (cells with styles and wrap flags, cursor, modes, replies, events, images) and the hash of
+   the lines after a tenth of each stream and two resizes; `hack/term-oracle.mjs` runs the
+   same streams through the xterm.js build of the Muxus checkout (its second argument, when
+   run from a worktree) and names the cases whose text, wrap flags, cursor or answers differ.
+   `MUXUS_TERM_RESIZES=300` adds that many made-up resize cases.
+4. Run `throughput` for the six streams with `perf stat` as above.
+
+On rio-vt 0.6.0, 90 of the 103 cases read as in xterm.js (the engine before: 56 of 102, the
+case added since being DECRQM). Of the 92 cases without a picture 88 do; the four that do
+not, and what a user sees of them, are in `terminal.md`. The eleven picture cases run without
+the image addon in the oracle, which needs a browser, so only two of them can agree; the
+pictures were compared in the app instead (above). No case that read as in xterm.js on 0.98.0
+reads differently now. Of 300 made-up resizes 242 end as in xterm.js cell for cell, and 276
+when the wrap mark of a buffer's first line is left out (0.98.0: 159 and 188); the rest are
+the wrap marks and the kept text named in `terminal.md`.
+
+rio-vt builds one C++ library, simdutf (UTF-8 validation and base64), in a build script: a
+build needs a C++ compiler, the Linux binary links `libstdc++` (symbols up to `GLIBCXX_3.4.21`,
+GCC 5), and `hack/cross-check.sh` compiles it for Windows and macOS with `zig c++`. Its
+`parking_lot` dependency is asked for with the `nightly` feature, which only switches code on
+for WebAssembly with atomics and builds on the stable toolchain for every target checked
+here (Linux, `x86_64-pc-windows-gnu`, `x86_64-apple-darwin`, Rust 1.100.0). The crates
+`rio-vt`, `rio-graphics` and `rio-unicode` are published without a license file, and the
+`simdutf` crate without that of the C++ library: `packaging/licenses` has both texts and
+`packaging/third_party_licenses.py` adds them to the list a package ships.
 
 ## The session's side of a flood (0.16.3 to 0.18)
 
