@@ -1,6 +1,9 @@
 //! The views other packages bring to the window (`ui::panels`): Workloads, Port forwarding
 //! and Source control in the sidebar's panel under its title row, and as the tools of panes.
 
+// The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
+// second module of one file, which the tests of a file of their own cannot avoid.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../tests/it/support/mod.rs"]
 mod support;
 
