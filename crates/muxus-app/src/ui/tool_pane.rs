@@ -41,7 +41,7 @@ use muxus_ui::theme::ActiveTheme;
 use muxus_ui::widgets::{Button, ButtonColor, pane_notice};
 
 use crate::ui::canvas::TabShown;
-use crate::ui::panels::{headed_panel, title_row};
+use crate::ui::panels::{headed_tool, title_row};
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
 
@@ -897,7 +897,8 @@ impl AppShell {
             panel.header_actions(cx)
         });
         let icon = view_meta(SidebarView::SourceControl).icon;
-        Some(headed_panel(
+        Some(headed_tool(
+            &tab.id,
             title_row(icon, source_control::TITLE, actions),
             panel,
         ))
@@ -928,7 +929,7 @@ impl AppShell {
             (panel.title(cx), panel.header_actions(cx))
         });
         let icon = view_meta(SidebarView::Environments).icon;
-        Some(headed_panel(title_row(icon, title, actions), panel))
+        Some(headed_tool(&tab.id, title_row(icon, title, actions), panel))
     }
 
     /// The readings of one host (`HostStatsPane connId visible` of a tab with `tool: stats`):

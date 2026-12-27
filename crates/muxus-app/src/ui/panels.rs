@@ -5,7 +5,9 @@
 //! to draw: a view says what it is called and which buttons stand at the row's end.
 
 use muxus_session::Backend;
-use muxus_ui::gpui_kit::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div};
+use muxus_ui::gpui_kit::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div,
+};
 use muxus_ui::widgets::PanelHeader;
 
 use crate::ui::shell::AppShell;
@@ -54,9 +56,23 @@ pub(crate) fn title_row(
         })
 }
 
-/// A view under its title row, filling what holds it (a panel of `layout/Sidebar.tsx`, or
-/// a tool pane without a heading).
+/// A view of the sidebar under its title row, filling its panel (`layout/Sidebar.tsx`).
 pub(crate) fn headed_panel(header: PanelHeader, view: impl IntoElement) -> AnyElement {
+    under_title_row(|| "panel-title-row".into(), header, view)
+}
+
+/// A tool under its title row, filling a pane that has no heading (`ToolPane.tsx` outside
+/// a `PanelActionsSlotContext`).
+pub(crate) fn headed_tool(tab_id: &str, header: PanelHeader, view: impl IntoElement) -> AnyElement {
+    under_title_row(|| format!("tool-title-row-{tab_id}"), header, view)
+}
+
+/// `row` names the title row for the tests of the window.
+fn under_title_row(
+    row: impl FnOnce() -> String,
+    header: PanelHeader,
+    view: impl IntoElement,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -64,7 +80,7 @@ pub(crate) fn headed_panel(header: PanelHeader, view: impl IntoElement) -> AnyEl
         .size_full()
         .min_w_0()
         .min_h_0()
-        .child(header)
+        .child(div().flex_none().debug_selector(row).child(header))
         .child(
             div()
                 .flex()
@@ -76,3 +92,10 @@ pub(crate) fn headed_panel(header: PanelHeader, view: impl IntoElement) -> AnyEl
         )
         .into_any_element()
 }
+
+/// The window's tests of these views. They are declared here, and not at the end of
+/// `ui/shell_tests.rs` with the window's other tests, so that they stand in files of one
+/// owner; they bring the same fixture.
+#[cfg(test)]
+#[path = "panels_tests.rs"]
+mod tests;

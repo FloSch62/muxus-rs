@@ -54,7 +54,7 @@ impl AppShell {
         );
     }
 
-    fn on_launcher_event(
+    pub(crate) fn on_launcher_event(
         &mut self,
         event: &LauncherEvent,
         window: &mut Window,
