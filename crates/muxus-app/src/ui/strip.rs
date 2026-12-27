@@ -662,7 +662,7 @@ impl AppShell {
             .collect();
         self.strip.spots.insert(ctx.key.clone(), spots);
         // FLIP: tabs whose place changed slide there from their old slots.
-        if self.update_tab_slides(&ctx.key, row_layout.slide_order()) {
+        if self.update_tab_slides(&ctx.key, row_layout.slide_order(), muxus_ui::clock::now(cx)) {
             window.request_animation_frame();
         }
         let inset = group_inset(scroll_state.can_scroll_left);
@@ -1302,7 +1302,11 @@ impl AppShell {
             .group(group.clone())
             .relative()
             // Sliding to a new place (FLIP): offset from its slot, easing to 0.
-            .left(px(self.tab_slide_offset(&ctx.key, &tab.id)))
+            .left(px(self.tab_slide_offset(
+                &ctx.key,
+                &tab.id,
+                muxus_ui::clock::now(cx),
+            )))
             .flex()
             .flex_none()
             .items_center()

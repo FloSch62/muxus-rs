@@ -398,7 +398,7 @@ impl AppShell {
         if state.aim == aim {
             return;
         }
-        let now = Instant::now();
+        let now = muxus_ui::clock::now(cx);
         let travel = match (&state.aim, &aim) {
             // `'@media (prefers-reduced-motion: reduce)': { transition: 'none' }`.
             _ if cx.reduce_motion() => None,
@@ -504,7 +504,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.show_aim_in_pointer(window, cx);
-        let now = Instant::now();
+        let now = muxus_ui::clock::now(cx);
         let state = &mut self.tab_motion.canvas;
         let shown = state.shown(now)?;
         let (_, aim) = state.aim.as_ref()?;

@@ -85,7 +85,7 @@ fn window_with(
 
 /// Where tab `id` is painted once every slide has arrived.
 fn tab_bounds(window: &WindowHandle<AppShell>, id: &str, cx: &mut TestAppContext) -> PxBounds {
-    // Tests have no clock to run the slides: land them.
+    // Where a tab ends up is asked here, not how it gets there: land the slides.
     window
         .update(cx, |shell, window, _| {
             shell.tab_motion.slides.clear();
@@ -983,10 +983,26 @@ fn the_pointer_says_what_an_aim_does_and_the_aim_stays_put_where_less_motion_is_
     );
     frames(&window, cx);
     assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
-    // To the other side: the box travels there.
+    let at_the_right = painted(&window, "drop-aim", cx).expect("the box of the aim");
+    // To the other side: the box travels there over its 90 ms (`transition: … 90ms` of
+    // the aim), on the application's clock: it sets off from where it was, no time passes
+    // by itself, half-way it is between the two places, and then it is there.
     assert_eq!(hold_over(left, cx), (true, true));
     frames(&window, cx);
     assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
+    let setting_off = painted(&window, "drop-aim", cx).expect("the box of the aim");
+    assert_eq!(setting_off, at_the_right);
+    pass(&window, 45, cx);
+    let on_its_way = painted(&window, "drop-aim", cx).expect("the box of the aim");
+    assert!(
+        on_its_way.left() < at_the_right.left(),
+        "{on_its_way:?} from {at_the_right:?}"
+    );
+    pass(&window, 45, cx);
+    let at_the_left = painted(&window, "drop-aim", cx).expect("the box of the aim");
+    assert!(at_the_left.left() < on_its_way.left());
+    pass(&window, 500, cx);
+    assert_eq!(painted(&window, "drop-aim", cx), Some(at_the_left));
 
     // Back over the tab's own place in the row: no aim, and the pointer the drag began with.
     assert!(!hold_over(from, cx).0);
@@ -1006,6 +1022,73 @@ fn the_pointer_says_what_an_aim_does_and_the_aim_stays_put_where_less_motion_is_
         Modifiers::none(),
     );
     frames(&window, cx);
+}
+
+/// `TabSlides` (the FLIP animation of `useTabReorder`): a tab that changes its place in its
+/// row slides there over 160 ms, measured on the application's clock: it sets off from
+/// where it was drawn, no time passes by itself, and when the time is up it stands in its
+/// place. The slides read the machine's clock before, so a test could only clear them.
+#[gpui::test]
+fn a_tab_that_changes_its_place_slides_there_on_the_applications_clock(cx: &mut TestAppContext) {
+    use muxus_app::features::notices::tab_strip::SLIDE_DURATION;
+    use muxus_app::state::tab_state::Edge;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a", "b", "c"], cx);
+    let pane = window
+        .update(cx, |shell, _, _| {
+            shell.tabs.tab(&ids[0]).expect("the tab").pane_id.clone()
+        })
+        .unwrap();
+    let offset = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                let row = shell.row_of_pane(&pane);
+                shell.tab_slide_offset(&row, &ids[0], muxus_ui::clock::now(cx))
+            })
+            .unwrap()
+    };
+    let drawn_at = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                shell.geometry.tabs.borrow()[&ids[0]].left()
+            })
+            .unwrap()
+    };
+    // At rest: whatever slid when the tabs opened has arrived.
+    pass(&window, 500, cx);
+    assert_eq!(offset(cx), 0.);
+    let first_place = drawn_at(cx);
+
+    // The first tab goes behind the last: it is drawn where it was, and slides from there.
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(shell.tabs.reorder_tab(&ids[0], &ids[2], Edge::After));
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    let setting_off = offset(cx);
+    assert!(
+        setting_off < -50.,
+        "from its old place to the left: {setting_off}"
+    );
+    assert_eq!(drawn_at(cx), first_place);
+    frames(&window, cx);
+    assert_eq!(offset(cx), setting_off, "no time passes by itself");
+    pass(&window, SLIDE_DURATION.as_millis() as u64 / 2, cx);
+    let half_way = offset(cx);
+    assert!(
+        half_way > setting_off && half_way < 0.,
+        "{setting_off} then {half_way}"
+    );
+    assert!(drawn_at(cx) > first_place);
+    pass(&window, SLIDE_DURATION.as_millis() as u64 / 2, cx);
+    assert_eq!(offset(cx), 0.);
+    let last_place = drawn_at(cx);
+    assert!(last_place > first_place + px(50.));
+    pass(&window, 500, cx);
+    assert_eq!(drawn_at(cx), last_place);
 }
 
 /// `transition: box-shadow` of a row of tabs (150 ms): the accent's line under a row that

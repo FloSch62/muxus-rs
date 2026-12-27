@@ -186,10 +186,15 @@ pub fn viewport_width(window: &Window) -> f32 {
 }
 
 impl AppShell {
-    /// Take a pane's order for this frame; tabs that moved start sliding.
-    /// `true` while slides still run (the window asks for another frame).
-    pub fn update_tab_slides(&mut self, pane_id: &str, order: Vec<(String, f32)>) -> bool {
-        let now = Instant::now();
+    /// Take a pane's order for the frame drawn at `now` (`muxus_ui::clock::now`); tabs
+    /// that moved start sliding. `true` while slides still run (the window asks for
+    /// another frame).
+    pub fn update_tab_slides(
+        &mut self,
+        pane_id: &str,
+        order: Vec<(String, f32)>,
+        now: Instant,
+    ) -> bool {
         let slides = self
             .tab_motion
             .slides
@@ -201,12 +206,12 @@ impl AppShell {
         slides.running(now)
     }
 
-    /// A tab's offset from its slot while it slides.
-    pub fn tab_slide_offset(&self, pane_id: &str, tab_id: &str) -> f32 {
+    /// A tab's offset from its slot at `now`, while it slides.
+    pub fn tab_slide_offset(&self, pane_id: &str, tab_id: &str, now: Instant) -> f32 {
         self.tab_motion
             .slides
             .get(pane_id)
-            .map_or(0., |slides| slides.offset(tab_id, Instant::now()))
+            .map_or(0., |slides| slides.offset(tab_id, now))
     }
 
     /// `revealTab`: when a row's active tab, its order or its room changed, scroll the row so
@@ -663,10 +668,11 @@ impl AppShell {
             return;
         }
         let same_pane = dragged.pane_id == pane_id;
+        let now = muxus_ui::clock::now(cx);
         let settled = self
             .tab_motion
             .settle_until
-            .is_none_or(|until| Instant::now() >= until);
+            .is_none_or(|until| now >= until);
         let hovered = {
             let bounds = self.geometry.tabs.borrow();
             self.tabs.pane_tabs(pane_id).into_iter().find_map(|tab| {
