@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muxus_app::features::environments::model::EnvironmentStatus;
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, dial};
@@ -28,15 +28,18 @@ use muxus_app::features::tmux::actions::{
 use muxus_app::features::tmux::dialogs::{TmuxAnswer, TmuxDialog, TmuxQuestion};
 use muxus_app::features::tmux::names::server_name;
 use muxus_app::features::tmux::plan::{
-    TmuxCanvas, connect_in_tmux, open_made, open_session, open_terminal,
+    TmuxCanvas, connect_in_tmux, new_session_target, open_made, open_session, open_terminal,
+    tmux_profile,
 };
 use muxus_app::features::tmux::records::{
-    HOSTS_STORAGE_NAME, ListedHost, TmuxFound, found_of, keeps_current, nothing_listed,
-    record_keeps_sessions, record_listed, remember_tmux,
+    HOSTS_STORAGE_NAME, ListedHost, TmuxFound, found_of, keeps_current, new_terminals_server,
+    nothing_listed, record_keeps_sessions, record_listed, remember_tmux,
 };
+use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::kept_hosts::listed_host_for_managed;
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
 use muxus_app::model::SessionProfile;
+use muxus_app::sidebar::open_host::OpenableHost;
 use muxus_app::state::kept_actions::{
     CHANGE_DEFAULT, DETACH, DETACH_HINT, END_TERMINAL, END_TERMINAL_HINT, FailedReadings,
     KeptClose, KeptEnd, KeptRequest, NEWS_READ_MS, QUIET_PARALLEL, QuietTries, TEND_MS,
@@ -51,10 +54,11 @@ use muxus_app::state::pane_actions::{
     split_session_to_tab_view,
 };
 use muxus_app::state::session_actions::{
-    open_like, split_active_pane, split_beside, split_copies_session, split_tab_view,
+    connect_target, open_like, open_or_replace, split_active_pane, split_beside,
+    split_copies_session, split_tab_view,
 };
 use muxus_app::state::tab_views::can_add_tab_view;
-use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::tabs::{TabPatch, TabStatus, TerminalTab};
 use muxus_app::state::workspace_layout::{PaneDirection, find_pane};
 use muxus_core::environments::{EnvironmentProvider, HostEnvironment};
 use muxus_core::protocol::TerminalClientMessage;
@@ -62,7 +66,8 @@ use muxus_core::tmux::{
     SessionServer, TmuxAction, TmuxActionResponse, TmuxPane, TmuxReadingResponse, TmuxSession,
 };
 use muxus_session::environments::EnvironmentSource;
-use muxus_session::{Backend, SessionEvent, SessionHandle};
+use muxus_session::{SessionEvent, SessionHandle};
+use muxus_store::prefs::state::NewTerminalKind;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -84,11 +89,13 @@ use crate::ui::sidebar::now_ms;
 use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::sidebar_menus::KeptAsk;
 
-/// Where the requests about kept sessions go: the backend, or in the window's tests answers
-/// that stand in for a server.
+/// Where the requests about kept sessions go: the backend, and in the window's tests
+/// answers that stand in for a server. A test build has no way to the backend from here:
+/// on this computer the backend would run the tmux of whoever runs the tests.
 #[derive(Clone)]
 pub(crate) enum KeptApi {
-    Backend(Backend),
+    #[cfg(not(test))]
+    Backend(muxus_session::Backend),
     #[cfg(test)]
     StandIn(std::sync::Arc<StandIn>),
 }
@@ -100,9 +107,13 @@ impl TmuxApi for KeptApi {
         fresh: bool,
     ) -> Result<TmuxReadingResponse, String> {
         match self {
+            #[cfg(not(test))]
             KeptApi::Backend(backend) => TmuxApi::sessions(backend, source, fresh).await,
             #[cfg(test)]
-            KeptApi::StandIn(server) => server.sessions(source),
+            KeptApi::StandIn(server) => {
+                let _ = fresh;
+                server.sessions(source)
+            }
         }
     }
 
@@ -112,6 +123,7 @@ impl TmuxApi for KeptApi {
         action: TmuxAction,
     ) -> Result<TmuxActionResponse, String> {
         match self {
+            #[cfg(not(test))]
             KeptApi::Backend(backend) => TmuxApi::act(backend, source, action).await,
             #[cfg(test)]
             KeptApi::StandIn(server) => server.act(source, action),
@@ -347,12 +359,18 @@ fn ssh_profile_of(host: &ListedHost) -> Option<muxus_app::model::SshProfile> {
 
 impl AppShell {
     /// Where requests about kept sessions go; none without the backend.
+    #[cfg(not(test))]
     fn kept_api(&self) -> Option<KeptApi> {
-        #[cfg(test)]
-        if let Some(server) = &self.kept.stand_in {
-            return Some(KeptApi::StandIn(server.clone()));
-        }
         self.data.backend().map(KeptApi::Backend)
+    }
+
+    /// In a test of the window the answers of a server are stood in, and no request ever
+    /// goes to the backend: a window whose test gave it no answers has every request
+    /// refused.
+    #[cfg(test)]
+    fn kept_api(&self) -> Option<KeptApi> {
+        let server = self.kept.stand_in.clone().unwrap_or_default();
+        Some(KeptApi::StandIn(server))
     }
 
     /// Ask the server that keeps a terminal for something, by its kind. The error is what
@@ -1181,6 +1199,10 @@ impl AppShell {
                 return Task::ready(true);
             }
         }
+        // A test of the window logs in nowhere: what a server says is stood in.
+        if cfg!(test) {
+            return Task::ready(false);
+        }
         let (Some(mut profile), Some(backend)) = (
             ssh_profile_of(host).filter(|_| !host.system_open_ssh),
             self.data.backend(),
@@ -1496,6 +1518,93 @@ impl AppShell {
         self.tabs_changed(cx);
     }
 
+    /// `newTerminalsServer`: the server a new terminal on the row `key` is a session of, or
+    /// nothing for an ordinary terminal: where new terminals are set to be, and that server
+    /// was found on the host.
+    fn new_terminals_server_on(&self, key: &str, cx: &mut Context<Self>) -> Option<SessionServer> {
+        let wanted = match self.prefs.new_terminals {
+            NewTerminalKind::Rex => SessionServer::Rex,
+            NewTerminalKind::Tmux => SessionServer::Tmux,
+            NewTerminalKind::Normal | NewTerminalKind::Ask => return None,
+        };
+        new_terminals_server(kept_hosts(cx).hosts.get(key), Some(wanted))
+    }
+
+    /// One more terminal on a host, as the + of its row and a click that connects ask for
+    /// it (`openLocalTerminal`, `connectManagedHost` and `connectTarget` with their
+    /// `plain`): of the kind new terminals are set to be where that server was found on the
+    /// host, which is a session of its own that the server starts for the tab and names;
+    /// an ordinary one everywhere else, and where `plain` asks for one whatever new
+    /// terminals are. `host` is absent for this computer.
+    pub(crate) fn new_on_host(
+        &mut self,
+        host: Option<&OpenableHost>,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let listed = match host {
+            None => Some(ListedHost::local()),
+            // A saved host that names what it attaches to keeps doing that
+            // (`savedHostSessionProfile`).
+            Some(OpenableHost::Saved(ManagedHost::Profile(entry)))
+                if entry
+                    .profile
+                    .session_profile()
+                    .is_some_and(|profile| is_kept_profile(&profile)) =>
+            {
+                None
+            }
+            Some(OpenableHost::Saved(saved)) => listed_host_for_managed(saved),
+            // A config host is listed under its alias, a destination that was only typed
+            // under what was typed.
+            Some(OpenableHost::Typed(target)) => {
+                let kept = kept_hosts(cx);
+                let keys = [format!("ssh:{target}"), format!("target:{target}")];
+                let record = keys.iter().find_map(|key| kept.hosts.get(key));
+                record.map(|record| record.host())
+            }
+        };
+        let server = listed
+            .as_ref()
+            .filter(|_| !plain)
+            .and_then(|listed| self.new_terminals_server_on(&listed.key, cx));
+        let started = match (&listed, server) {
+            (Some(listed), Some(SessionServer::Tmux)) => {
+                tmux_profile(listed, &new_session_target()).map(|profile| (listed, profile))
+            }
+            // A Rex server starts its session here once Rex is in the tree.
+            _ => None,
+        };
+        let now = Instant::now();
+        match (started, host) {
+            (Some((listed, profile)), _) => {
+                let title = host.map_or("Local", |host| host.name()).to_owned();
+                let key = format!("kept:{}:tmux", listed.key);
+                let id = self
+                    .launch_guard
+                    .launch_once(&mut self.tabs, key, now, |tabs| {
+                        open_or_replace(tabs, profile, &title, None)
+                    });
+                if let Some(color) = listed.color().filter(|color| !color.is_empty()) {
+                    let color = TabPatch {
+                        color: Some(Some(color.to_owned())),
+                        ..TabPatch::default()
+                    };
+                    self.tabs.update(&id, color);
+                }
+            }
+            (None, None) => self.open_local(None, cx),
+            (None, Some(OpenableHost::Saved(saved))) => {
+                self.connect_host(saved, None, cx);
+            }
+            (None, Some(OpenableHost::Typed(target))) => {
+                let (tabs, guard) = (&mut self.tabs, &mut self.launch_guard);
+                connect_target(tabs, guard, target, target, None, now);
+            }
+        }
+        self.tabs_changed(cx);
+    }
+
     /// What a host's menu asks of what keeps sessions on it (`SidebarAction::KeptSessions`).
     pub(crate) fn on_kept_ask(
         &mut self,
@@ -1670,5 +1779,40 @@ async fn wait_closed(session: &SessionHandle) {
             Some(SessionEvent::Closed { .. }) | None => return,
             Some(_) => {}
         }
+    }
+}
+
+/// Start the session of a tab's terminal (`DataSource::open_terminal`), which is where every
+/// terminal of the window starts.
+///
+/// In a test of the window a terminal that a server keeps is never started: the backend
+/// would run the host's tmux for it, and on this computer that is the tmux of whoever runs
+/// the tests, with their sessions in it. Such a terminal fails to start instead, and what a
+/// server says is stood in ([`StandIn`]).
+pub(crate) fn start_session(
+    data: &dyn muxus_app::data_source::DataSource,
+    connect: TerminalClientMessage,
+) -> muxus_app::session::link::SessionLink {
+    #[cfg(test)]
+    if let TerminalClientMessage::Connect { profile, .. } = &connect
+        && muxus_app::state::tab_groups::kept_session(Some(&SessionProfile::from(profile.clone())))
+            .is_some()
+    {
+        return muxus_app::session::link::SessionLink::failed(KEPT_TERMINAL_IN_A_TEST);
+    }
+    data.open_terminal(connect)
+}
+
+/// What a kept terminal says instead of starting in a test of the window.
+#[cfg(test)]
+pub(crate) const KEPT_TERMINAL_IN_A_TEST: &str =
+    "A test of the window starts no terminal that a server keeps.";
+
+/// Whether a profile names a terminal that a server keeps.
+fn is_kept_profile(profile: &SessionProfile) -> bool {
+    match profile {
+        SessionProfile::Ssh(ssh) => ssh.environment.is_some(),
+        SessionProfile::Local(local) => local.environment.is_some(),
+        _ => false,
     }
 }

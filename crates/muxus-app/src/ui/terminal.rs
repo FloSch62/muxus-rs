@@ -942,7 +942,7 @@ impl AppShell {
             }
         };
         let fresh_session = matches!(connect, TerminalClientMessage::Connect { .. });
-        let link = self.data.open_terminal(connect);
+        let link = crate::ui::kept_sessions::start_session(self.data.as_ref(), connect);
         let generation = terminal.generation;
         let gate = Arc::new(Mutex::new(InputGate::default()));
         let writer = link.writer.clone();

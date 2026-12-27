@@ -86,7 +86,7 @@ fn replace_active_empty(
         .then_some(id)
 }
 
-fn open_or_replace(
+pub fn open_or_replace(
     tabs: &mut TabsState,
     profile: SessionProfile,
     title: &str,
