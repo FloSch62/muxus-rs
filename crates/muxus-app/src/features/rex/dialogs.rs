@@ -364,11 +364,12 @@ impl RexDialog {
                     .mr_auto()
                     .flex()
                     .items_center()
-                    .child(
+                    .child(named(
+                        "rex-end-check",
                         Checkbox::new("rex-end-check", self.checked)
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
-                    )
+                    ))
                     .child(
                         label(asked.checkbox)
                             .size(body2.size)
@@ -381,7 +382,8 @@ impl RexDialog {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
+                    .child(named(
+                        "rex-end-cancel",
                         self.answer_button(
                             "rex-end-cancel",
                             "Cancel",
@@ -390,8 +392,9 @@ impl RexDialog {
                         )
                         .color(ButtonColor::Inherit)
                         .min_height(TALL_BUTTON),
-                    )
-                    .child(
+                    ))
+                    .child(named(
+                        "rex-end-confirm",
                         self.answer_button(
                             "rex-end-confirm",
                             asked.confirm_label,
@@ -410,7 +413,7 @@ impl RexDialog {
                             ButtonColor::Primary
                         })
                         .min_height(TALL_BUTTON),
-                    ),
+                    )),
             );
         let paper = self
             .paper("rex-end-dialog", compact_paper(&theme), cx)
@@ -449,19 +452,24 @@ impl RexDialog {
                     .child(compact_title(&asked.title, &theme)),
             )
             .child(
-                div().flex_none().mr(px(-6.)).child(
-                    IconButton::new("rex-close-settings", "SettingsOutlined")
-                        .icon_size(18.)
-                        .padding(5.)
-                        .ink(p.text.secondary)
-                        .tooltip(asked.settings_hint)
-                        .on_click(
-                            cx.listener(|_, _, _, cx| cx.emit(RexDialogEvent::ChangeDefault)),
-                        ),
-                ),
+                div()
+                    .flex_none()
+                    .mr(px(-6.))
+                    .debug_selector(|| "rex-close-settings".into())
+                    .child(
+                        IconButton::new("rex-close-settings", "SettingsOutlined")
+                            .icon_size(18.)
+                            .padding(5.)
+                            .ink(p.text.secondary)
+                            .tooltip(asked.settings_hint)
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(RexDialogEvent::ChangeDefault)),
+                            ),
+                    ),
             );
-        let end = self
-            .answer_button(
+        let end = named(
+            "rex-close-end",
+            self.answer_button(
                 "rex-close-end",
                 asked.end_label,
                 |_| RexDialogEvent::Answered(RexAnswer::End),
@@ -477,10 +485,12 @@ impl RexDialog {
             })
             .padding_x(10.)
             .min_height(TALL_BUTTON)
-            .tooltip(asked.end_hint);
+            .tooltip(asked.end_hint),
+        );
         let actions = compact_actions()
             .child(div().mr_auto().child(end))
-            .child(
+            .child(named(
+                "rex-close-cancel",
                 self.answer_button(
                     "rex-close-cancel",
                     asked.cancel_label,
@@ -489,8 +499,9 @@ impl RexDialog {
                 )
                 .color(ButtonColor::Inherit)
                 .min_height(TALL_BUTTON),
-            )
-            .child(
+            ))
+            .child(named(
+                "rex-close-detach",
                 self.answer_button(
                     "rex-close-detach",
                     asked.detach_label,
@@ -502,7 +513,7 @@ impl RexDialog {
                 .padding_x(16.)
                 .min_height(TALL_BUTTON)
                 .tooltip(asked.detach_hint),
-            );
+            ));
         let paper = self
             .paper("rex-close-dialog", compact_paper(&theme), cx)
             .child(heading)
@@ -611,11 +622,12 @@ impl RexDialog {
                     .ml(px(-11.))
                     .flex()
                     .items_center()
-                    .child(
+                    .child(named(
+                        "rex-link-check",
                         Checkbox::new("rex-link-check", self.checked)
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
-                    )
+                    ))
                     .child(
                         label(asked.checkbox_label)
                             .size(body2.size)
@@ -629,16 +641,20 @@ impl RexDialog {
             .justify_end()
             .gap(px(8.))
             .p(px(8.))
-            .child(self.answer_button(
+            .child(named(
                 "rex-link-cancel",
-                "Cancel",
-                |_| RexDialogEvent::Link {
-                    confirmed: false,
-                    ticked: false,
-                },
-                cx,
+                self.answer_button(
+                    "rex-link-cancel",
+                    "Cancel",
+                    |_| RexDialogEvent::Link {
+                        confirmed: false,
+                        ticked: false,
+                    },
+                    cx,
+                ),
             ))
-            .child(
+            .child(named(
+                "rex-link-open",
                 self.answer_button(
                     "rex-link-open",
                     asked.confirm_label,
@@ -649,7 +665,7 @@ impl RexDialog {
                     cx,
                 )
                 .contained(),
-            );
+            ));
         let paper = self
             .paper("rex-link-dialog", div(), cx)
             .m(px(32.))
@@ -676,6 +692,14 @@ impl RexDialog {
             );
         self.over_window("rex-link-backdrop", paper, window, cx)
     }
+}
+
+/// A control under the name a test finds it by.
+fn named(name: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex_none()
+        .debug_selector(|| name.into())
+        .child(control)
 }
 
 /// `'& button': { minHeight: 32 }` of `closeActions`.
