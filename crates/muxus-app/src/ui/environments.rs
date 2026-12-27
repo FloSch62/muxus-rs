@@ -99,6 +99,8 @@ impl AppShell {
                             cx,
                         );
                     }
+                    // Both are for whoever keeps the hosts' Rex and tmux sessions.
+                    EnvironmentsHubEvent::Read { .. } | EnvironmentsHubEvent::Released(_) => {}
                 },
             ),
         ];
