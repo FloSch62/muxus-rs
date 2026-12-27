@@ -317,8 +317,10 @@ pub fn mark_link(
     if !link.shrinks {
         words = words.no_truncate();
     }
+    let named = group.to_string();
     let mut element = div()
         .id(ElementId::Name(group.clone()))
+        .debug_selector(move || named)
         .group(group.clone())
         .relative()
         .flex()
@@ -369,12 +371,14 @@ pub fn host_mark_element(
     on_ask: impl Fn(HostMarkAsk, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let p = theme.palette;
-    let id = ElementId::Name(format!("kept-host-mark-{name}").into());
+    let named = format!("kept-host-mark-{name}");
+    let id = ElementId::Name(named.clone().into());
     let tooltip = mark.tooltip().to_owned();
     let Some(ask) = mark.ask() else {
         // What the server said is wrong: said on hover, with nothing to click.
         return div()
             .id(id)
+            .debug_selector(move || named)
             .flex()
             .flex_none()
             .child(icon(
@@ -386,26 +390,6 @@ pub fn host_mark_element(
             .into_any_element();
     };
     match mark {
-        HostMark::Problem(_) => div().into_any_element(),
-        HostMark::Connecting { .. } => div()
-            .id(id.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .p(px(2.))
-            .rounded_full()
-            .cursor_pointer()
-            .hover(move |style| style.bg(p.action.hover))
-            .child(CircularProgress::new(id, 11., p.text.secondary).thickness(5.))
-            .tooltip(Tooltip::text(tooltip))
-            // The row beneath neither takes the press nor opens for the click.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_ask(ask, window, cx);
-            })
-            .into_any_element(),
         HostMark::Words {
             words,
             warning,
@@ -426,6 +410,7 @@ pub fn host_mark_element(
         )
         .into_any_element(),
         HostMark::NotConnected { .. } => div()
+            .debug_selector(move || named)
             .flex()
             .flex_none()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -441,6 +426,27 @@ pub fn host_mark_element(
                         on_ask(ask, window, cx);
                     }),
             )
+            .into_any_element(),
+        // A ring that turns while Muxus connects; a problem was said above.
+        HostMark::Connecting { .. } | HostMark::Problem(_) => div()
+            .id(id.clone())
+            .debug_selector(move || named)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .p(px(2.))
+            .rounded_full()
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.action.hover))
+            .child(CircularProgress::new(id, 11., p.text.secondary).thickness(5.))
+            .tooltip(Tooltip::text(tooltip))
+            // The row beneath neither takes the press nor opens for the click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_ask(ask, window, cx);
+            })
             .into_any_element(),
     }
 }

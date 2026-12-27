@@ -18,8 +18,8 @@ use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
 use muxus_app::features::tmux::names::server_name;
 use muxus_app::features::tmux::records::{
-    TmuxHostRecord, kept_servers_label, record_has_server, record_listed, session_servers_of,
-    startable_servers_of,
+    ListedHost, TmuxHostRecord, kept_servers_label, record_has_server, record_listed,
+    session_servers_of, startable_servers_of,
 };
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::managed::{
@@ -100,6 +100,12 @@ pub enum SidebarMenu {
         servers: Vec<SessionServer>,
         position: Point<Pixels>,
     },
+    /// Right-click on a host with kept sessions that is no host of the sidebar, or its
+    /// options button; `key` is its row's (`RexHostMenu` of `SessionRowMenu.tsx`).
+    KeptHost {
+        key: String,
+        position: Point<Pixels>,
+    },
 }
 
 /// Where the + of a row opens one more terminal.
@@ -143,7 +149,8 @@ impl SidebarMenu {
             | SidebarMenu::Add { position }
             | SidebarMenu::LocalShell { position, .. }
             | SidebarMenu::Session { position, .. }
-            | SidebarMenu::NewOnHost { position, .. } => *position,
+            | SidebarMenu::NewOnHost { position, .. }
+            | SidebarMenu::KeptHost { position, .. } => *position,
         }
     }
 }
@@ -958,6 +965,126 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
     rows
 }
 
+/// How a host that was only typed is reached: the destination of its SSH profile
+/// (`host.profile.target` where `host.profile.kind === 'ssh'`).
+pub(crate) fn typed_target(host: &ListedHost) -> Option<String> {
+    let profile = host.rest.get("profile")?;
+    if profile.get("kind").and_then(|kind| kind.as_str()) != Some("ssh") {
+        return None;
+    }
+    profile
+        .get("target")
+        .and_then(|target| target.as_str())
+        .filter(|target| !target.is_empty())
+        .map(str::to_owned)
+}
+
+/// What the menu of a host with kept sessions that is no sidebar host reads (`RexHostMenu`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptHostMenuInput<'a> {
+    /// The key of the host's row.
+    pub key: &'a str,
+    pub kept: &'a KeptListing,
+    /// The tabs of this window open to the host.
+    pub open_tabs: &'a [String],
+    /// What new terminals are (`newTerminals` of the preferences).
+    pub new_terminals: NewTerminalKind,
+    pub stay_connected: bool,
+    pub connection_kept: bool,
+}
+
+/// The menu of a host with kept sessions that is no sidebar host: a destination that was
+/// only typed. It has no row in the tree to carry these, so it gets a menu of its own
+/// (`RexHostMenu` of `SessionRowMenu.tsx`).
+pub(crate) fn kept_host_menu_rows(input: &KeptHostMenuInput<'_>) -> Vec<MenuRow> {
+    let KeptHostMenuInput {
+        key,
+        kept,
+        open_tabs,
+        new_terminals,
+        stay_connected,
+        connection_kept,
+    } = *input;
+    let mut rows = kept_host_rows(&KeptHostInput {
+        key,
+        record: &kept.record,
+        link: Some(&kept.link),
+        remote: kept.host.is_remote(),
+        system_open_ssh: kept.host.system_open_ssh,
+        compact: false,
+        stay_connected,
+        connection_kept,
+    });
+    // The rows of this menu have no icons, but for the box of what is ticked.
+    for row in &mut rows {
+        if let MenuRow::Item(entry) = row
+            && entry.id != "kept-monitor"
+        {
+            entry.icon = None;
+        }
+    }
+    // The last of them takes the host out of the sidebar, and ends the menu.
+    let mut remove = rows.pop();
+    if let Some(MenuRow::Item(entry)) = &mut remove {
+        entry.label = "Remove from the sidebar".into();
+    }
+    // Where a click on the host starts a session Rex or tmux keeps, the menu names the way
+    // to an ordinary one.
+    let server = match new_terminals {
+        NewTerminalKind::Rex => Some(SessionServer::Rex),
+        NewTerminalKind::Tmux => Some(SessionServer::Tmux),
+        NewTerminalKind::Normal | NewTerminalKind::Ask => None,
+    }
+    .filter(|server| session_servers_of(Some(&kept.record)).contains(server));
+    if let Some(server) = server
+        && let Some(target) = typed_target(&kept.host)
+    {
+        rows.push(
+            plain_entry(
+                "kept-host-plain",
+                format!("Connect without {}", server_name(server)),
+                act(SidebarAction::PlainTerminal(NewOn::Typed {
+                    key: key.to_owned(),
+                    target,
+                })),
+            )
+            .into(),
+        );
+    }
+    rows.push(
+        plain_entry(
+            "kept-host-close-tabs",
+            close_tabs_label(open_tabs.len()),
+            act(SidebarAction::CloseTabs(open_tabs.to_vec())),
+        )
+        .disabled(open_tabs.is_empty())
+        .into(),
+    );
+    rows.push(MenuRow::Divider);
+    rows.push(
+        plain_entry(
+            "kept-host-save",
+            "Save as host…",
+            act(SidebarAction::SaveKeptHost {
+                key: key.to_owned(),
+            }),
+        )
+        .into(),
+    );
+    rows.push(
+        plain_entry(
+            "kept-host-environments",
+            format!("Show in {ENVIRONMENTS_PANEL_LABEL}"),
+            act(SidebarAction::ShowKeptHost {
+                key: key.to_owned(),
+            }),
+        )
+        .into(),
+    );
+    rows.extend(remove);
+    rows
+}
+
 /// What a folder's menu reads (the props `useFolderMenu` gives `FolderContextMenu`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FolderMenuInput<'a> {
@@ -1304,7 +1431,8 @@ pub(crate) struct LocalShellMenuInput<'a> {
 /// Right-click on Local terminal, a saved shell profile or a WSL distribution.
 pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<MenuRow> {
     let mut rows: Vec<MenuRow> = vec![
-        // Beside "New tmux session" the row's own entry says which kind it opens.
+        // Beside "New Rex session" the row's own entry says which kind it opens: this one
+        // is the ordinary terminal, whatever new terminals are set to be.
         entry(
             "shell-open",
             if input.profile.is_none() {
@@ -1313,9 +1441,9 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                 "Open"
             },
             "Terminal",
-            MenuCommand::Emit(match input.profile {
-                Some(profile) => SidebarEvent::OpenLocalShell(profile.clone()),
-                None => SidebarEvent::OpenLocalTerminal,
+            act(match input.profile {
+                Some(profile) => SidebarAction::PlainShell(profile.clone()),
+                None => SidebarAction::PlainTerminal(NewOn::Local),
             }),
         )
         .into(),
@@ -1337,8 +1465,7 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
         }));
     }
     // A running distribution that keeps nothing yet is not listed with its servers, and
-    // can still take a first session. Rex has not landed in this build, so only tmux is
-    // offered.
+    // can still take a first session.
     let running = input
         .distribution
         .is_some_and(|distribution| distribution.running == Some(true));
@@ -1347,10 +1474,7 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
             .kept
             .link
             .is_some_and(|link| link.state == KeptLinkState::Live);
-        for server in startable_servers_of(input.kept.record, live)
-            .into_iter()
-            .filter(|server| *server == SessionServer::Tmux)
-        {
+        for server in startable_servers_of(input.kept.record, live) {
             rows.push(
                 entry(
                     format!("shell-new-{}", server.as_str()),
@@ -1676,18 +1800,23 @@ impl SessionSidebar {
         cx.notify();
     }
 
-    /// What is known of what keeps sessions on the host of a row. The panel is told of the
-    /// hosts whose sessions it lists; a host that lists nothing, or whose sessions were
-    /// hidden, is not among them.
+    /// What is known of what keeps sessions on the host of a row: of a host whose sessions
+    /// the panel lists, or else of one that lists nothing or whose sessions were hidden,
+    /// which its menu puts back.
     fn kept_facts(&self, key: &str) -> KeptFacts<'_> {
         let kept = self
             .sessions
             .by_key
             .get(key)
             .and_then(|sessions| sessions.kept.as_ref());
+        let unlisted = self.feed.unlisted.get(key);
         KeptFacts {
-            record: kept.map(|kept| &kept.record),
-            link: kept.map(|kept| &kept.link),
+            record: kept
+                .map(|kept| &kept.record)
+                .or(unlisted.map(|unlisted| &unlisted.record)),
+            link: kept
+                .map(|kept| &kept.link)
+                .or(unlisted.and_then(|unlisted| unlisted.link.as_ref())),
             connection_kept: self.kept_connections.contains(key),
         }
     }
@@ -1843,6 +1972,20 @@ impl SessionSidebar {
             }),
             SidebarMenu::Add { .. } => add_menu_rows(self.reorder_enabled()),
             SidebarMenu::NewOnHost { on, servers, .. } => new_on_host_rows(on, servers),
+            SidebarMenu::KeptHost { key, .. } => {
+                let entry = self.sessions.by_key.get(key);
+                let Some(kept) = entry.and_then(|entry| entry.kept.as_ref()) else {
+                    return Vec::new();
+                };
+                kept_host_menu_rows(&KeptHostMenuInput {
+                    key,
+                    kept,
+                    open_tabs: self.open_tabs(key),
+                    new_terminals,
+                    stay_connected,
+                    connection_kept: self.kept_connections.contains(key),
+                })
+            }
             SidebarMenu::LocalShell { profile, wsl, .. } => {
                 // Of the row the menu is for: this computer's row lists what runs here, and
                 // the row that stands for a WSL distribution what runs in it. Any other

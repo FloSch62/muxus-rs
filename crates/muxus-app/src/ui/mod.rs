@@ -38,6 +38,7 @@ mod shortcuts;
 mod sidebar;
 mod sidebar_dnd;
 mod sidebar_feed;
+mod sidebar_kept;
 mod sidebar_keys;
 mod sidebar_menus;
 mod sidebar_panel;

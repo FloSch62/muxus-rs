@@ -34,6 +34,7 @@ use muxus_app::features::rex::hub::{
     DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
 };
 use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
+use muxus_app::features::rex::save_host::{SavingHost, SavingStep};
 use muxus_app::features::rex::section::RexRequest;
 use muxus_app::features::rex::sessions::{
     KeptAction, KeptReading, RexHostAdded, can_end_tab_terminal, typed_rex_host,
@@ -113,6 +114,8 @@ struct Slot {
     asking: Option<Question>,
     /// The colors the server of each attached kept tab was last told.
     colors: HashMap<String, TerminalColors>,
+    /// The host that was only typed and is being saved from the editor (`useSaveRexHost`).
+    saving: Option<SavingHost>,
     _subscriptions: Vec<Subscription>,
     _follow: Task<()>,
 }
@@ -420,6 +423,7 @@ impl AppShell {
                 waiting: VecDeque::new(),
                 asking: None,
                 colors: HashMap::new(),
+                saving: None,
                 _subscriptions: subscriptions,
                 _follow: follow,
             },
@@ -498,7 +502,85 @@ impl AppShell {
         }
         self.sync_rex_tabs(cx);
         self.sync_rex_logins(&hub, cx);
+        self.sync_saving_host(&hub, cx);
         self.show_rex_question(window, cx);
+    }
+
+    /// "Save as host" of a host with kept sessions that was only typed: the editor opens
+    /// filled in with it, and the host that then appears among the saved ones takes over
+    /// what was read of the typed one (`useSaveRexHost`).
+    pub(crate) fn save_kept_host(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .rex_host(key, cx)
+            .and_then(|host| host.profile)
+            .map(|ssh| ssh.target)
+        else {
+            return;
+        };
+        let known: Vec<String> = self
+            .sidebar
+            .read(cx)
+            .all_hosts()
+            .iter()
+            .map(ManagedHost::key)
+            .collect();
+        let id = cx.entity_id();
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.saving = Some(SavingHost::new(key, known));
+        }
+        self.add_host(Some(target), window, cx);
+    }
+
+    /// Before each frame while a typed host is being saved: the one host that appeared
+    /// among the saved ones takes over its record, and the connection kept to the typed
+    /// one is let go.
+    fn sync_saving_host(&mut self, hub: &Entity<RexHub>, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let Some(mut saving) = slot(cx, id).and_then(|slot| slot.saving.clone()) else {
+            return;
+        };
+        let hosts = self.sidebar.read(cx).all_hosts();
+        let keys: Vec<String> = hosts.iter().map(ManagedHost::key).collect();
+        let editor_open = self
+            .overlays
+            .iter()
+            .any(|overlay| overlay.key == "host-editor");
+        let step = saving.step(
+            keys.iter().map(String::as_str),
+            editor_open,
+            crate::ui::sidebar::now_ms(),
+        );
+        let from = saving.from.clone();
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.saving = (step == SavingStep::Waiting).then_some(saving);
+        }
+        let SavingStep::Adopt(key) = step else {
+            return;
+        };
+        let saved = hosts
+            .iter()
+            .find(|host| host.key() == key)
+            .and_then(environment_host_for_managed);
+        if let Some(saved) = saved {
+            hub.update(cx, |hub, cx| {
+                hub.adopt_host(&from, &saved, cx);
+                hub.stop_keeping_rex(&from, cx);
+            });
+        }
+    }
+
+    /// "Show in Workloads" of a host with kept sessions that is no host of the sidebar
+    /// (`showHostEnvironments`).
+    pub(crate) fn show_kept_host(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (Some(panel), Some(host)) = (self.environments_hub(cx), self.rex_host(key, cx)) else {
+            return;
+        };
+        panel.update(cx, |panel, cx| panel.show_host(host, cx));
     }
 
     /// The tabs changed: the hub follows them.

@@ -2,7 +2,7 @@
 //! beneath a host and for the bar above them (`useSidebarSessions`,
 //! `session-row-actions.ts`, the handlers of `SessionSidebar.tsx`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
@@ -28,7 +28,7 @@ use muxus_app::state::tab_state::TerminalTab;
 use muxus_ui::gpui_kit::{App, Context, EntityId, Global, Pixels, Point, Window};
 
 use crate::ui::shell::{AppShell, ShellMenu};
-use crate::ui::sidebar::{SidebarAction, SidebarFeed};
+use crate::ui::sidebar::{SidebarAction, SidebarFeed, UnlistedKept};
 
 /// The hosts on which something keeps sessions running, and their sessions as they were
 /// last read (`useRexHostsStore`), as each window lists them: the hosts are the same in
@@ -98,6 +98,32 @@ impl AppShell {
         (listings, folded)
     }
 
+    /// What is known of the hosts whose kept sessions the panel does not list: those taken
+    /// out of the sidebar by hand, and those that keep nothing yet. Their menus put the
+    /// sessions back, or start a first one.
+    fn unlisted_kept(
+        &self,
+        listings: &[KeptListing],
+        cx: &mut Context<Self>,
+    ) -> BTreeMap<String, UnlistedKept> {
+        let window = cx.entity_id();
+        let kept = kept_hosts(cx, window);
+        if kept.hosts.len() == listings.len() {
+            return BTreeMap::new();
+        }
+        kept.hosts
+            .iter()
+            .filter(|(key, _)| !listings.iter().any(|listing| listing.host.key == **key))
+            .map(|(key, record)| {
+                let unlisted = UnlistedKept {
+                    record: record.clone(),
+                    link: kept.links.get(key).cloned(),
+                };
+                (key.clone(), unlisted)
+            })
+            .collect()
+    }
+
     /// What the window's Rex hub holds of the hosts that keep sessions, after every change
     /// of it: the item it keeps in the client state, and how current each host is here.
     pub(crate) fn set_kept_hosts(
@@ -148,6 +174,7 @@ impl AppShell {
                 .collect(),
             cx,
         );
+        let unlisted = self.unlisted_kept(&listings, cx);
         let feed = SidebarFeed {
             tabs,
             active_id: self.tabs.active_id.clone(),
@@ -155,6 +182,7 @@ impl AppShell {
             icons,
             listings,
             folded,
+            unlisted,
         };
         // The hosts tabs list the same hosts and what runs on them.
         self.sync_hosts_tabs(&feed, window, cx);

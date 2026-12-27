@@ -13,12 +13,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+use muxus_app::features::rex::host_mark::listing_stale;
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
-use muxus_app::features::tmux::records::kept_servers_label;
+use muxus_app::features::tmux::records::{TmuxHostRecord, kept_servers_label};
 use muxus_app::hosts::sidebar_sessions::{
-    HostSessions, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab,
-    build_sidebar_sessions, is_session_row_key, narrow_host_groups, share_sidebar_sessions,
+    HostSessions, KeptLink, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput,
+    SidebarTab, build_sidebar_sessions, is_session_row_key, narrow_host_groups,
+    share_sidebar_sessions,
 };
 use muxus_app::hosts::table::{HostKind, host_folder_label, managed_host_kind};
 use muxus_app::hosts::tree::{
@@ -84,7 +86,7 @@ use crate::ui::sidebar_shells::LocalShells;
 
 /// The key the group of hosts with kept sessions that are not saved folds by
 /// (`UNSAVED_REX_KEY`).
-const UNSAVED_KEPT_KEY: &str = "rex-unsaved";
+pub(crate) const UNSAVED_KEPT_KEY: &str = "rex-unsaved";
 /// How far the button or mark at a host row's end reaches past the padding of other rows.
 const ROW_END_REACH: f32 = 3.;
 
@@ -114,6 +116,18 @@ pub struct SidebarFeed {
     /// The rows whose sessions are folded away, kept for every window and every run with
     /// the records of the hosts that keep sessions (`collapsed`).
     pub folded: BTreeSet<String>,
+    /// What is known of the hosts whose kept sessions are not listed, by key: those taken
+    /// out of the sidebar by hand, and those that keep nothing yet. Their menus put the
+    /// sessions back, or start a first one.
+    pub unlisted: BTreeMap<String, UnlistedKept>,
+}
+
+/// The record of a host whose kept sessions the panel does not list, and how current it is
+/// where something was tried.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlistedKept {
+    pub record: TmuxHostRecord,
+    pub link: Option<KeptLink>,
 }
 
 /// A right-click handler on a fixed row.
@@ -158,6 +172,25 @@ pub enum SidebarAction {
     /// The menu of a row's +: an ordinary terminal there, whatever new terminals are set to
     /// be (`onPlain` of `NewOnHost`).
     PlainTerminal(crate::ui::sidebar_menus::NewOn),
+    /// "Open" of a saved shell's menu: the shell itself, whatever new terminals are set to
+    /// be (`openLocalShellProfile` with `plain`).
+    PlainShell(LocalShellProfileConfig),
+    /// "Save as host" of a host with kept sessions that is no host of the sidebar; `key`
+    /// is its row's (`useSaveRexHost`).
+    SaveKeptHost {
+        key: String,
+    },
+    /// "Show in Workloads" of such a host (`showHostEnvironments`).
+    ShowKeptHost {
+        key: String,
+    },
+    /// A kept session dropped beside another session of its host (`placeSession`).
+    PlaceSession {
+        host: String,
+        session: String,
+        target: String,
+        edge: muxus_app::state::tab_state::Edge,
+    },
     /// A saved page, in a browser of this computer or in a tab ("Open in browser",
     /// "Open in tab").
     OpenPage {
@@ -361,6 +394,9 @@ pub struct SessionSidebar {
     pub(crate) host_total: usize,
     /// How deep the folder in scope is: a host's folder is named from there on.
     scope_depth: usize,
+    /// The session dragged among its neighbours, and the clock of the ages the rows say
+    /// (`ui::sidebar_kept`).
+    pub(crate) kept: crate::ui::sidebar_kept::KeptPanel,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -427,6 +463,7 @@ impl SessionSidebar {
             shown_tree: HostTree::default(),
             host_total: 0,
             scope_depth: 0,
+            kept: Default::default(),
             _subscriptions: vec![
                 subscription,
                 // A folder that follows a shared sessions link shows how the link is doing.
@@ -460,6 +497,7 @@ impl SessionSidebar {
             self.folded_hosts.clone_from(&feed.folded);
             self.feed = feed;
             self.rebuild();
+            self.tick_ages(cx);
             cx.notify();
         }
     }
@@ -1205,6 +1243,7 @@ impl Focusable for SessionSidebar {
 impl Render for SessionSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle_drag(cx);
+        self.settle_session_drag(cx);
         self.sync_window();
         let theme = *cx.theme();
         let p = theme.palette;
@@ -1310,7 +1349,7 @@ impl Render for SessionSidebar {
             ));
         }
         let mut scroll_content = div().flex().flex_col().pb(px(8.)).child(list);
-        let unsaved = self.unsaved_host_rows(&theme, cx);
+        let unsaved = self.unsaved_host_rows(&theme, window, cx);
         let unsaved_found = !unsaved.is_empty();
         if unsaved_found {
             scroll_content = scroll_content.child(
@@ -1613,6 +1652,8 @@ impl SessionSidebar {
         let p = theme.palette;
         let sessions = self.sessions.by_key.get(LOCAL_ENVIRONMENT_KEY);
         let kept = sessions.and_then(|sessions| sessions.kept.as_ref());
+        // What is listed here is what was last seen: the row says how old it is.
+        let noted = kept.filter(|kept| listing_stale(Some(kept)));
         let open_tabs = sessions.map_or(0, |sessions| sessions.tab_ids.len());
         let expanded = self.sessions_expanded(LOCAL_ENVIRONMENT_KEY);
         let foldable =
@@ -1645,11 +1686,16 @@ impl SessionSidebar {
                     .when(!foldable, |el| el.ml(px(TREE_CHEVRON_SLOT)))
                     .child(icon("Terminal", 16., p.text.secondary)),
             )
-            .child(div().flex_1().min_w_0().child(label_text(
-                "Local terminal".into(),
-                p.sidebar_ink,
-                450.,
-            )));
+            // Beside the notes of what is listed here the name keeps to its own width.
+            .child(
+                if noted.is_some() {
+                    div().flex_initial()
+                } else {
+                    div().flex_1()
+                }
+                .min_w_0()
+                .child(label_text("Local terminal".into(), p.sidebar_ink, 450.)),
+            );
         if !expanded
             && let Some(live) = sessions
                 .map(|sessions| sessions.live_tabs)
@@ -1660,6 +1706,9 @@ impl SessionSidebar {
                     .flex_none()
                     .child(row_note(format!("{live} open"), p.text.secondary)),
             );
+        }
+        if let Some(noted) = noted {
+            row = row.child(self.kept_notes(noted, &group, theme));
         }
         if kept.is_some() || open_tabs > 0 {
             row = row.child(self.new_on_row(
@@ -1694,6 +1743,9 @@ impl SessionSidebar {
         }
         let row = row
             .children(self.environment_mark(LOCAL_ENVIRONMENT_KEY, window, cx))
+            .children(kept.and_then(|kept| {
+                self.kept_mark(LOCAL_ENVIRONMENT_KEY, kept, noted.is_some(), 0., theme, cx)
+            }))
             .on_click(
                 cx.listener(|this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -1720,16 +1772,32 @@ impl SessionSidebar {
             for entry in launchers {
                 rows.push(self.local_shell_row(entry, theme, cx));
             }
-            rows.extend(self.pinned_session_rows(&self.local_rows, theme, cx));
+            rows.extend(self.pinned_session_rows(&self.local_rows, theme, window, cx));
         }
         rows
     }
 
     /// The rows beneath a host that is listed outside the tree (`SessionRows`).
-    fn pinned_session_rows(
+    /// What a host that is listed outside the tree lists beneath itself, one step in and
+    /// unfolded as the rows of the tree are.
+    pub(crate) fn rows_beneath(&self, entry: &HostSessions) -> Vec<VisibleNode> {
+        let is_expanded = |key: &str| {
+            sessions_expanded_in(
+                self.filtering(),
+                &self.folded_in_search,
+                &self.expanded_sessions,
+                &self.folded_hosts,
+                key,
+            )
+        };
+        flatten_session_rows(&entry.rows, &is_expanded, SessionRowsAt::depth(1))
+    }
+
+    pub(crate) fn pinned_session_rows(
         &self,
         rows: &[VisibleNode],
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         rows.iter()
@@ -1743,209 +1811,10 @@ impl SessionSidebar {
                     None,
                     theme,
                 );
-                Some(self.session_row(row, node, SessionRowPlace::Pinned, shell, theme, cx))
+                let place = SessionRowPlace::Pinned(row.depth);
+                Some(self.session_row(row, node, place, shell, window, cx))
             })
             .collect()
-    }
-
-    /// `UnsavedRexHosts`: the hosts kept sessions are listed for that are no hosts of the
-    /// sidebar, such as a destination that was only typed. They have no folder to be listed
-    /// in, so they get a group of their own above the tree, where each can be saved as a
-    /// host and filed like any other.
-    fn unsaved_host_rows(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = theme.palette;
-        let hosts: Vec<(&String, &HostSessions, &KeptListing)> = self
-            .sessions
-            .unsaved
-            .iter()
-            .filter_map(|key| {
-                let entry = self.sessions.by_key.get(key)?;
-                let kept = entry.kept.as_ref()?;
-                if self.active_only && !self.sessions.active.contains(key) {
-                    return None;
-                }
-                Some((key, entry, kept))
-            })
-            .collect();
-        if hosts.is_empty() {
-            return Vec::new();
-        }
-        let open = self.sessions_expanded(UNSAVED_KEPT_KEY);
-        let chevron = icon("ChevronRight", 16., p.text.disabled).with_transformation(
-            Transformation::rotate(radians(if open {
-                std::f32::consts::FRAC_PI_2
-            } else {
-                0.
-            })),
-        );
-        let mut rows = vec![
-            row_shell("unsaved-kept-hosts".into(), 0, None, theme)
-                .gap(px(4.))
-                .cursor_pointer()
-                .child(chevron)
-                .child(div().flex_1().min_w_0().child(
-                    label_text("Session hosts not saved".into(), p.text.secondary, 550.).size(12.),
-                ))
-                .child(
-                    div().flex_none().min_w(px(14.)).flex().justify_end().child(
-                        label(hosts.len().to_string())
-                            .size(11.)
-                            .line_height(16.5)
-                            .color(p.text.disabled)
-                            .no_truncate(),
-                    ),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.set_sessions_expanded(UNSAVED_KEPT_KEY, !open, cx);
-                }))
-                .into_any_element(),
-        ];
-        if !open {
-            return rows;
-        }
-        for (key, entry, kept) in hosts {
-            let host = &kept.host;
-            let foldable = !entry.rows.is_empty();
-            let expanded = foldable && self.sessions_expanded(key);
-            let open_tabs = entry.tab_ids.len();
-            let group: SharedString = format!("unsaved-host-{key}").into();
-            // A destination that was only typed is opened as it was typed.
-            let target = key.strip_prefix("target:").map(str::to_string);
-            let mut row = row_shell(
-                ElementId::Name(format!("unsaved-host-{key}").into()),
-                0,
-                None,
-                theme,
-            )
-            .group(group.clone())
-            .gap(px(ROW_GAP))
-            .cursor_pointer();
-            if foldable {
-                let toggle_key = key.clone();
-                let entity = cx.entity().downgrade();
-                row = row.child(row_chevron(
-                    ElementId::Name(format!("unsaved-chevron-{key}").into()),
-                    expanded,
-                    false,
-                    theme,
-                    Some(Box::new(move |_, _, cx| {
-                        let key = toggle_key.clone();
-                        let _ = entity.update(cx, |this, cx| {
-                            this.set_sessions_expanded(&key, !expanded, cx);
-                        });
-                    })),
-                ));
-            }
-            let color = host.color().and_then(try_hex);
-            row = row
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .when(!foldable, |el| el.ml(px(TREE_CHEVRON_SLOT)))
-                        .child(icon("DnsOutlined", 16., color.unwrap_or(p.text.secondary))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(host_label(host.label.clone().into(), p.sidebar_ink)),
-                );
-            if !expanded && entry.live_tabs > 0 {
-                row = row.child(div().flex_none().child(row_note(
-                    format!("{} open", entry.live_tabs),
-                    p.text.secondary,
-                )));
-            }
-            if let Some(target) = target.clone() {
-                row = row.child(self.new_on_row(
-                    &group,
-                    ElementId::Name(format!("unsaved-new-{key}").into()),
-                    NewOn::Typed {
-                        key: key.clone(),
-                        target: target.clone(),
-                    },
-                    Some(kept),
-                    SidebarEvent::Action(SidebarAction::OpenTypedHost {
-                        target,
-                        new_session: true,
-                    }),
-                    cx,
-                ));
-            }
-            if open_tabs > 0 {
-                let ids = entry.tab_ids.clone();
-                let entity = cx.entity().downgrade();
-                row = row.child(row_action(
-                    &group,
-                    ElementId::Name(format!("unsaved-close-{key}").into()),
-                    "Close",
-                    close_tabs_label(open_tabs, Some(kept_servers_label(Some(&kept.record)))),
-                    move |_, _, cx| {
-                        let ids = ids.clone();
-                        let _ = entity.update(cx, |_, cx| {
-                            cx.emit(SidebarEvent::Action(SidebarAction::CloseTabs(ids)));
-                        });
-                    },
-                ));
-            }
-            if let Some(target) = target.clone() {
-                // Save it as a host of the sidebar, so it can go in a folder.
-                let entity = cx.entity().downgrade();
-                row = row.child(
-                    div().flex_none().child(
-                        muxus_ui::widgets::link::Link::new(
-                            ElementId::Name(format!("unsaved-save-{key}").into()),
-                            "Save as host",
-                        )
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let target = target.clone();
-                            let _ = entity.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::AddHost {
-                                    prefill: Some(target),
-                                });
-                            });
-                        }),
-                    ),
-                );
-            }
-            if let Some(target) = target {
-                row = row.on_click(cx.listener(
-                    move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if !click_opens_row(event.click_count() as u32, this.open_gesture) {
-                            return;
-                        }
-                        cx.emit(SidebarEvent::Action(SidebarAction::OpenTypedHost {
-                            target: target.clone(),
-                            new_session: false,
-                        }));
-                    },
-                ));
-            }
-            rows.push(row.into_any_element());
-            if expanded {
-                let folded_in_search = &self.folded_in_search;
-                let expanded_sessions = &self.expanded_sessions;
-                let folded = &self.folded_hosts;
-                let filtering = self.filtering();
-                let is_expanded = |key: &str| {
-                    sessions_expanded_in(
-                        filtering,
-                        folded_in_search,
-                        expanded_sessions,
-                        folded,
-                        key,
-                    )
-                };
-                let beneath =
-                    flatten_session_rows(&entry.rows, &is_expanded, SessionRowsAt::depth(1));
-                rows.extend(self.pinned_session_rows(&beneath, theme, cx));
-            }
-        }
-        rows
     }
 
     fn render_row(
@@ -2044,9 +1913,13 @@ impl SessionSidebar {
                         )
                     })
                     .filter(|detail| !detail.is_empty());
+                // What is listed beneath it is what was last seen: the row says how old it
+                // is in the room its name leaves, where a detail does not take it.
+                let noted = kept.filter(|kept| detail.is_none() && listing_stale(Some(kept)));
                 // An expanded SSH host shows its address in the space left by the name.
                 let show_address = expanded
                     && detail.is_none()
+                    && noted.is_none()
                     && title.as_ref() != address
                     && managed_host_kind(host) == HostKind::Ssh;
                 let mut icon_box = div()
@@ -2142,7 +2015,7 @@ impl SessionSidebar {
                 }
                 // Beside a detail the name keeps its width: the detail gives way first
                 // (`flex: 1 1 auto` against `0 1000000 auto`).
-                let name_box = if show_address {
+                let name_box = if show_address || noted.is_some() {
                     div().flex_initial().min_w_0()
                 } else if detail.is_some() {
                     div().flex_auto().min_w_0()
@@ -2161,6 +2034,8 @@ impl SessionSidebar {
                     );
                 } else if show_address {
                     el = el.child(row_filling_detail(address.clone(), theme));
+                } else if let Some(noted) = noted {
+                    el = el.child(self.kept_notes(noted, &group_name, theme));
                 }
                 if is_match {
                     el = el.child(
@@ -2257,12 +2132,15 @@ impl SessionSidebar {
                     ));
                 }
                 // The buttons unfold ahead of the marks, which stay where the pointer went
-                // for them. The mark of the host's own server (Rex) follows them here.
+                // for them. The mark of what keeps the host's sessions ends the row.
                 el.children(
                     (!stopped)
                         .then(|| self.environment_mark(&key, window, cx))
                         .flatten(),
                 )
+                .children(kept.and_then(|kept| {
+                    self.kept_mark(&key, kept, noted.is_some(), ROW_END_REACH, theme, cx)
+                }))
                 .child(bounds_probe(&row_anchor))
                 // The card would cover an open menu; MUI's modal menu takes
                 // the hover away from the row.
@@ -2525,7 +2403,8 @@ impl SessionSidebar {
                 el.into_any_element()
             }
             RowNode::Session(node) => {
-                self.session_row(row, node, SessionRowPlace::Tree, shell, theme, cx)
+                let place = SessionRowPlace::Tree(depth);
+                self.session_row(row, node, place, shell, window, cx)
             }
         }
     }
@@ -2612,7 +2491,7 @@ pub(crate) fn host_label(name: SharedString, ink: Hsla) -> Label {
 
 /// What the × of a row says. `kept` names what keeps the host's sessions, where something
 /// does (`closeTabsLabel`).
-fn close_tabs_label(count: usize, kept: Option<&str>) -> String {
+pub(crate) fn close_tabs_label(count: usize, kept: Option<&str>) -> String {
     let tabs = if count == 1 {
         "its tab".to_string()
     } else {

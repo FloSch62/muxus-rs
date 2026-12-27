@@ -649,6 +649,17 @@ impl AppShell {
                 self.connect_host_plain(&host, cx);
             }
             SidebarAction::PlainTerminal(on) => self.open_plain_terminal(&on, cx),
+            SidebarAction::PlainShell(profile) => {
+                self.open_shell_profile(&profile, None, true, cx);
+            }
+            SidebarAction::SaveKeptHost { key } => self.save_kept_host(&key, window, cx),
+            SidebarAction::ShowKeptHost { key } => self.show_kept_host(&key, cx),
+            SidebarAction::PlaceSession {
+                host,
+                session,
+                target,
+                edge,
+            } => self.place_kept_session(&host, &session, &target, edge, cx),
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),
             SidebarAction::KeptRow { node, ask } => self.on_kept_row_ask(&node, ask, cx),

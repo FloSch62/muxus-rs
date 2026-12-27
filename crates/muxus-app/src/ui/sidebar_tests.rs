@@ -1820,9 +1820,10 @@ mod menus {
                 "Local shell settings…",
             ]
         );
+        // "Open" is the shell itself, whatever new terminals are set to be.
         assert!(matches!(
-            &row(&rows, "Open").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "mine"
+            action(row(&rows, "Open")),
+            SidebarAction::PlainShell(profile) if profile.id == "mine"
         ));
         // One listed automatically can be saved as a profile; stopped, there is nothing
         // of it to stop.
@@ -1875,9 +1876,10 @@ mod menus {
             labels(&rows),
             ["New terminal", "---", "Local shell settings…"]
         );
+        // Named beside "New Rex session", this one is the ordinary terminal.
         assert!(matches!(
-            row(&rows, "New terminal").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalTerminal)
+            action(row(&rows, "New terminal")),
+            SidebarAction::PlainTerminal(NewOn::Local)
         ));
         assert!(matches!(
             action(row(&rows, "Local shell settings…")),
@@ -1911,8 +1913,8 @@ mod menus {
         });
         assert_eq!(labels(&rows), ["Open", "---", "Local shell settings…"]);
         assert!(matches!(
-            &row(&rows, "Open").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "fish"
+            action(row(&rows, "Open")),
+            SidebarAction::PlainShell(profile) if profile.id == "fish"
         ));
         assert!(matches!(
             action(row(&rows, "Local shell settings…")),
@@ -2416,5 +2418,533 @@ mod layouts {
         let to = h.row_point("gamma", 0.9);
         h.drag(from, to);
         assert!(h.actions().is_empty());
+    }
+}
+
+/// What a host's row says and offers of the servers that keep its sessions, the hosts with
+/// kept sessions that are not saved, a session dragged among its neighbours, and what a WSL
+/// distribution keeps (`RexHostMark.tsx`, `SidebarPinnedRows.tsx`, `SessionRow.tsx`,
+/// `LocalShellContextMenu.tsx`).
+mod kept {
+    use muxus_app::features::tmux::records::{ListedHost, TmuxHostRecord};
+    use muxus_app::hosts::RowNode;
+    use muxus_app::hosts::sidebar_sessions::{
+        KeptLink, KeptLinkReason, KeptLinkState, KeptListing,
+    };
+    use muxus_app::state::tab_state::Edge;
+    use muxus_core::api::WslDistribution;
+    use muxus_core::tmux::SessionServer;
+    use serde_json::json;
+
+    use super::*;
+    use crate::ui::sidebar::{SidebarFeed, UnlistedKept};
+    use crate::ui::sidebar_menus::{KeptAsk, MenuCommand, MenuRow, SidebarMenu};
+
+    /// What was last read of a host that keeps these sessions, each with one shell.
+    fn record(host: &ListedHost, server: SessionServer, sessions: &[&str]) -> TmuxHostRecord {
+        let sessions: Vec<serde_json::Value> = sessions
+            .iter()
+            .map(|name| {
+                json!({
+                    "id": format!("session:{name}"),
+                    "label": name,
+                    "server": server.as_str(),
+                    "windows": [{
+                        "id": format!("window:{name}"),
+                        "label": "w",
+                        "terminals": [{ "id": format!("block:{name}"), "label": "shell" }],
+                        "layout": { "terminal": format!("block:{name}") },
+                    }],
+                })
+            })
+            .collect();
+        let mut record: TmuxHostRecord = serde_json::from_value(json!({
+            "key": host.key,
+            "label": host.label,
+            "running": true,
+            "seenAt": 1_000,
+            "sessions": sessions,
+        }))
+        .expect("a record");
+        record.servers = Some(vec![server]);
+        record
+    }
+
+    fn listing(host: ListedHost, sessions: &[&str], link: KeptLink) -> KeptListing {
+        KeptListing {
+            record: record(&host, SessionServer::Rex, sessions),
+            host,
+            link,
+        }
+    }
+
+    fn alpha(sessions: &[&str], link: KeptLink) -> KeptListing {
+        let host = ListedHost::remote(
+            "ssh:alpha",
+            "alpha",
+            json!({ "kind": "ssh", "target": "alpha" }),
+        );
+        listing(host, sessions, link)
+    }
+
+    fn offline(reason: Option<KeptLinkReason>) -> KeptLink {
+        KeptLink {
+            state: KeptLinkState::Offline,
+            reason,
+            problem: None,
+        }
+    }
+
+    fn feed(h: &mut Harness<'_>, listings: Vec<KeptListing>) {
+        feed_with(h, listings, Vec::new());
+    }
+
+    fn feed_with(h: &mut Harness<'_>, listings: Vec<KeptListing>, unlisted: Vec<TmuxHostRecord>) {
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_feed(
+                SidebarFeed {
+                    listings,
+                    unlisted: unlisted
+                        .into_iter()
+                        .map(|record| (record.key.clone(), UnlistedKept { record, link: None }))
+                        .collect(),
+                    ..SidebarFeed::default()
+                },
+                cx,
+            )
+        });
+        h.redraw();
+    }
+
+    /// A click in the middle of what was painted under `selector`.
+    fn click(h: &mut Harness<'_>, selector: &'static str) {
+        let bounds =
+            h.cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not painted"));
+        h.cx.simulate_click(bounds.center(), Modifiers::none());
+        h.redraw();
+    }
+
+    fn labels(rows: &[MenuRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                MenuRow::Item(entry) => entry.label.clone(),
+                MenuRow::Divider => "---".into(),
+                MenuRow::Submenu { label, .. } => (*label).into(),
+            })
+            .collect()
+    }
+
+    fn action<'a>(rows: &'a [MenuRow], label: &str) -> &'a SidebarAction {
+        rows.iter()
+            .find_map(|row| match row {
+                MenuRow::Item(entry) if entry.label == label => match &entry.command {
+                    MenuCommand::Emit(SidebarEvent::Action(action)) => Some(action),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no row {label}"))
+    }
+
+    fn menu(h: &mut Harness<'_>, menu: SidebarMenu) -> Vec<MenuRow> {
+        h.sidebar
+            .read_with(h.cx, |sidebar, cx| sidebar.menu_rows(&menu, cx))
+    }
+
+    fn at() -> Point<Pixels> {
+        point(px(10.), px(10.))
+    }
+
+    /// The mark at the end of a host's row is the way out of the state it names.
+    #[gpui::test]
+    fn the_mark_of_a_host_asks_what_its_state_calls_for(cx: &mut TestAppContext) {
+        const MARK: &str = "kept-host-mark-ssh:alpha";
+        let mut h = harness(cx);
+        let asked = |h: &mut Harness<'_>| match h.actions().as_slice() {
+            [SidebarAction::KeptSessions { key, ask }] => {
+                assert_eq!(key, "ssh:alpha");
+                *ask
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        // Read as they are: the row says nothing of its server.
+        feed(
+            &mut h,
+            vec![alpha(&["main"], KeptLink::of(KeptLinkState::Live))],
+        );
+        assert!(h.cx.debug_bounds(MARK).is_none());
+        // Its login needs the person: "Sign in" connects.
+        feed(
+            &mut h,
+            vec![alpha(&["main"], offline(Some(KeptLinkReason::Login)))],
+        );
+        click(&mut h, MARK);
+        assert_eq!(asked(&mut h), KeptAsk::Read);
+        // Out of reach: "retry" tries again.
+        feed(
+            &mut h,
+            vec![alpha(&["main"], offline(Some(KeptLinkReason::Unreachable)))],
+        );
+        click(&mut h, MARK);
+        assert_eq!(asked(&mut h), KeptAsk::Read);
+        // Merely not connected: the small mark reads its sessions.
+        feed(&mut h, vec![alpha(&["main"], offline(None))]);
+        click(&mut h, MARK);
+        assert_eq!(asked(&mut h), KeptAsk::Read);
+        // While Muxus connects, the ring stops that.
+        feed(
+            &mut h,
+            vec![alpha(&["main"], KeptLink::of(KeptLinkState::Connecting))],
+        );
+        click(&mut h, MARK);
+        assert_eq!(asked(&mut h), KeptAsk::StopConnecting);
+        // A Rex server that does not run is started from the row.
+        let mut stopped = alpha(&[], KeptLink::of(KeptLinkState::Live));
+        stopped.record.running = false;
+        feed(&mut h, vec![stopped]);
+        click(&mut h, MARK);
+        assert_eq!(asked(&mut h), KeptAsk::StartServer);
+        // The click was the mark's own: the row beneath did not open.
+        assert!(h.events.borrow().is_empty());
+    }
+
+    /// A session is dragged to another place among the sessions of its host, and Alt+Arrow
+    /// moves it a place.
+    #[gpui::test]
+    fn a_session_moves_among_the_sessions_of_its_host(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        feed(
+            &mut h,
+            vec![alpha(
+                &["main", "logs", "notes"],
+                KeptLink::of(KeptLinkState::Live),
+            )],
+        );
+        let at = h.index_of("alpha");
+        let beneath: Vec<String> = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar.rows[at + 1..at + 4]
+                .iter()
+                .map(|row| row.node.label().to_string())
+                .collect()
+        });
+        assert_eq!(beneath, ["main", "logs", "notes"]);
+
+        // Onto the lower half of another session: after it.
+        let (from, to) = (h.row_point("main", 0.5), h.row_point("notes", 0.8));
+        h.drag(from, to);
+        match h.actions().as_slice() {
+            [
+                SidebarAction::PlaceSession {
+                    host,
+                    session,
+                    target,
+                    edge,
+                },
+            ] => {
+                assert_eq!(
+                    (host.as_str(), session.as_str(), target.as_str(), *edge),
+                    ("ssh:alpha", "session:main", "session:notes", Edge::After)
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Onto the upper half: before it.
+        let (from, to) = (h.row_point("notes", 0.5), h.row_point("logs", 0.2));
+        h.drag(from, to);
+        match h.actions().as_slice() {
+            [
+                SidebarAction::PlaceSession {
+                    session,
+                    target,
+                    edge,
+                    ..
+                },
+            ] => {
+                assert_eq!(
+                    (session.as_str(), target.as_str(), *edge),
+                    ("session:notes", "session:logs", Edge::Before)
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Dropped on itself it stays, and nothing of the drag is left.
+        let (from, to) = (h.row_point("logs", 0.3), h.row_point("logs", 0.7));
+        h.drag(from, to);
+        assert!(h.actions().is_empty());
+        let over = h
+            .sidebar
+            .read_with(h.cx, |sidebar, _| sidebar.kept.drag.source.is_none());
+        assert!(over);
+
+        // Alt+Arrow on the row moves the session one place.
+        let logs = h.index_of("logs");
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            sidebar.focus_index(logs, window, cx)
+        });
+        h.cx.simulate_keystrokes("alt-up");
+        match h.actions().as_slice() {
+            [SidebarAction::MoveSession { node, up }] => {
+                assert_eq!((node.label.as_str(), *up), ("logs", true));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A destination that was only typed is listed above the tree with what it keeps,
+    /// where it is saved as a host, and has a menu of its own.
+    #[gpui::test]
+    fn a_host_that_is_not_saved_has_a_row_and_a_menu_of_its_own(cx: &mut TestAppContext) {
+        const KEY: &str = "target:ops@build-01";
+        let typed = |link: KeptLink| {
+            let host = ListedHost::remote(
+                KEY,
+                "ops@build-01",
+                json!({ "kind": "ssh", "target": "ops@build-01" }),
+            );
+            listing(host, &["main"], link)
+        };
+        let mut h = harness(cx);
+        feed(&mut h, vec![typed(KeptLink::of(KeptLinkState::Live))]);
+        let unsaved: Vec<String> = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar
+                .unsaved_hosts()
+                .iter()
+                .map(|(key, ..)| (*key).clone())
+                .collect()
+        });
+        assert_eq!(unsaved, [KEY]);
+        // It is no row of the tree.
+        let in_tree = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar.rows.iter().any(|row| row.key == KEY)
+        });
+        assert!(!in_tree);
+
+        // "Save as host" opens the editor for it.
+        click(&mut h, "kept-host-mark-save-target:ops@build-01");
+        match h.actions().as_slice() {
+            [SidebarAction::SaveKeptHost { key }] => assert_eq!(key, KEY),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Beside a mark that is spelled out there is no room for it: the mark has the row.
+        feed(&mut h, vec![typed(offline(Some(KeptLinkReason::Login)))]);
+        assert!(
+            h.cx.debug_bounds("kept-host-mark-save-target:ops@build-01")
+                .is_none()
+        );
+        click(&mut h, "kept-host-mark-target:ops@build-01");
+        match h.actions().as_slice() {
+            [SidebarAction::KeptSessions { key, ask }] => {
+                assert_eq!((key.as_str(), *ask), (KEY, KeptAsk::Read));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Its menu: what its server takes, its tabs, saving it, and taking it out.
+        let rows = menu(
+            &mut h,
+            SidebarMenu::KeptHost {
+                key: KEY.into(),
+                position: at(),
+            },
+        );
+        assert_eq!(
+            labels(&rows),
+            [
+                "New Rex session…",
+                "Sign in for its Rex sessions…",
+                "Monitor Rex in the background",
+                "Close its tab",
+                "---",
+                "Save as host…",
+                "Show in Workloads",
+                "Remove from the sidebar",
+            ]
+        );
+        assert!(matches!(
+            action(&rows, "Save as host…"),
+            SidebarAction::SaveKeptHost { key } if key == KEY
+        ));
+        assert!(matches!(
+            action(&rows, "Show in Workloads"),
+            SidebarAction::ShowKeptHost { key } if key == KEY
+        ));
+        assert!(matches!(
+            action(&rows, "Remove from the sidebar"),
+            SidebarAction::KeptSessions { key, ask: KeptAsk::Hide(true) } if key == KEY
+        ));
+        // Nothing is open to it: there is no tab to close.
+        let disabled: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MenuRow::Item(entry) if entry.disabled => Some(entry.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disabled, ["Close its tab"]);
+    }
+
+    fn ubuntu() -> ListedHost {
+        ListedHost {
+            key: "wsl:ubuntu".into(),
+            label: "Ubuntu".into(),
+            system_open_ssh: false,
+            rest: json!({ "wsl": "Ubuntu" })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A WSL distribution is a host of the panel: what Rex and tmux keep in it is listed
+    /// beneath its row, and its menu starts a first session or puts hidden sessions back.
+    #[gpui::test]
+    fn what_a_wsl_distribution_keeps_is_listed_beneath_it(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_local_shell_prefs(Vec::new(), true, Default::default(), cx);
+            sidebar.set_wsl_distributions(
+                vec![WslDistribution {
+                    name: "Ubuntu".into(),
+                    is_default: false,
+                    running: Some(true),
+                    kept: None,
+                    sessions: None,
+                    icon: None,
+                }],
+                cx,
+            );
+        });
+        h.redraw();
+        let host = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar
+                .all_hosts()
+                .into_iter()
+                .find(|host| host.key() == "wsl:ubuntu")
+                .expect("the distribution is a host")
+        });
+        let shell_menu = |h: &mut Harness<'_>| {
+            menu(
+                h,
+                SidebarMenu::Host {
+                    host: host.clone(),
+                    position: at(),
+                },
+            )
+        };
+
+        // Nothing was read of it yet: its menu is the shell's.
+        assert_eq!(
+            labels(&shell_menu(&mut h)),
+            [
+                "Open",
+                "Keep running in background",
+                "Stop…",
+                "Move to folder…",
+                "Save as profile",
+                "---",
+                "WSL settings…",
+            ]
+        );
+
+        // Its sessions were taken out of the sidebar by hand: nothing is listed beneath it,
+        // and its menu puts them back.
+        let mut hidden = record(&ubuntu(), SessionServer::Rex, &["build"]);
+        hidden.hidden = Some(true);
+        feed_with(&mut h, Vec::new(), vec![hidden.clone()]);
+        let rows = shell_menu(&mut h);
+        assert_eq!(labels(&rows)[..2], ["Open", "Show its Rex sessions"]);
+        assert!(matches!(
+            action(&rows, "Show its Rex sessions"),
+            SidebarAction::KeptSessions { key, ask: KeptAsk::Hide(false) } if key == "wsl:ubuntu"
+        ));
+        // Only tmux was found in it, and it keeps nothing: there is nothing to list, and it
+        // takes a first session.
+        let mut tmux_only = record(&ubuntu(), SessionServer::Tmux, &[]);
+        tmux_only.running = false;
+        feed_with(&mut h, Vec::new(), vec![tmux_only]);
+        let rows = shell_menu(&mut h);
+        assert_eq!(labels(&rows)[..2], ["Open", "New tmux session…"]);
+        assert!(matches!(
+            action(&rows, "New tmux session…"),
+            SidebarAction::KeptSessions {
+                key,
+                ask: KeptAsk::NewSession(SessionServer::Tmux),
+            } if key == "wsl:ubuntu"
+        ));
+
+        // What it keeps is listed beneath its row, under its own key.
+        let kept = KeptListing {
+            record: {
+                let mut record = record(&ubuntu(), SessionServer::Rex, &["build", "notes"]);
+                record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
+                record
+            },
+            host: ubuntu(),
+            link: KeptLink::of(KeptLinkState::Live),
+        };
+        feed(&mut h, vec![kept]);
+        let at_row = h.index_of("Ubuntu");
+        let beneath: Vec<(String, String)> = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar.rows[at_row + 1..]
+                .iter()
+                .map_while(|row| match &row.node {
+                    RowNode::Session(node) => Some((node.host_key.clone(), node.label.clone())),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(
+            beneath,
+            [
+                ("wsl:ubuntu".to_owned(), "build".to_owned()),
+                ("wsl:ubuntu".to_owned(), "notes".to_owned()),
+            ]
+        );
+        let listed_here = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar
+                .sessions
+                .by_key
+                .get("wsl:ubuntu")
+                .is_some_and(|sessions| sessions.rows.len() == 2)
+                && !sessions_of_this_computer(sidebar)
+        });
+        assert!(listed_here, "not with this computer's own sessions");
+        // With sessions listed, the menu carries the rows of what keeps them.
+        let rows = shell_menu(&mut h);
+        assert_eq!(
+            labels(&rows)[..5],
+            [
+                "Open",
+                "New Rex session…",
+                "New tmux session…",
+                "Refresh its Rex sessions",
+                "Hide its Rex sessions",
+            ]
+        );
+        for (label, server) in [
+            ("New Rex session…", SessionServer::Rex),
+            ("New tmux session…", SessionServer::Tmux),
+        ] {
+            assert!(matches!(
+                action(&rows, label),
+                SidebarAction::KeptSessions { key, ask: KeptAsk::NewSession(asked) }
+                    if key == "wsl:ubuntu" && *asked == server
+            ));
+        }
+        // "Open" is the distribution's own shell, whatever new terminals are set to be.
+        assert!(matches!(
+            action(&rows, "Open"),
+            SidebarAction::PlainShell(profile) if profile.id == "wsl:Ubuntu"
+        ));
+    }
+
+    /// Whether anything is listed with this computer's own row.
+    fn sessions_of_this_computer(sidebar: &SessionSidebar) -> bool {
+        sidebar
+            .sessions
+            .by_key
+            .get(muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY)
+            .is_some_and(|sessions| !sessions.rows.is_empty())
     }
 }
