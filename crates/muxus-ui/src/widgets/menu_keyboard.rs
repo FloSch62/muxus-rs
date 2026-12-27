@@ -52,6 +52,8 @@ struct Entry {
     focus: FocusHandle,
     selected: bool,
     label: SharedString,
+    /// The row of choices it stands in side by side with others, if it does.
+    row: Option<ElementId>,
 }
 
 /// The items of one open menu, rebuilt every frame as they are laid out.
@@ -88,6 +90,14 @@ impl Registry {
             .collect()
     }
 
+    fn rows(&self) -> Vec<Option<ElementId>> {
+        self.items
+            .borrow()
+            .iter()
+            .map(|entry| entry.row.clone())
+            .collect()
+    }
+
     fn labels(&self) -> Vec<SharedString> {
         self.items
             .borrow()
@@ -116,6 +126,27 @@ pub(crate) fn register_item(
     selected: bool,
     cx: &mut App,
 ) -> Option<FocusHandle> {
+    register(id, label, selected, None, cx)
+}
+
+/// The focus a [`super::MenuChoice`] takes as an item of the menu being laid out: one of
+/// the choices of `row` that stand side by side, or a stop of the list by itself.
+pub(crate) fn register_choice(
+    id: &ElementId,
+    label: &SharedString,
+    row: Option<&ElementId>,
+    cx: &mut App,
+) -> Option<FocusHandle> {
+    register(id, label, false, row.cloned(), cx)
+}
+
+fn register(
+    id: &ElementId,
+    label: &SharedString,
+    selected: bool,
+    row: Option<ElementId>,
+    cx: &mut App,
+) -> Option<FocusHandle> {
     let registry = SCOPES.with(|scopes| scopes.borrow().last().cloned())?;
     let focus = item_focus(id, cx)?;
     registry.items.borrow_mut().push(Entry {
@@ -123,6 +154,7 @@ pub(crate) fn register_item(
         focus: focus.clone(),
         selected,
         label: label.clone(),
+        row,
     });
     Some(focus)
 }
@@ -346,6 +378,43 @@ pub fn step(key: &str, current: Option<usize>, count: usize) -> Option<usize> {
     }
 }
 
+/// [`step`] for a list in which some items stand side by side in a row (`rows` names the
+/// row of each item that is in one): the color flags in the menu of a tab. Up and Down
+/// take such a row as one stop: they enter it at its near end and leave it in one step.
+/// Left and Right walk the row and wrap in it; outside a row they are not the list's keys.
+pub fn step_in_rows<R: PartialEq>(
+    key: &str,
+    current: Option<usize>,
+    rows: &[Option<R>],
+) -> Option<usize> {
+    let count = rows.len();
+    let row = |index: usize| rows.get(index).and_then(Option::as_ref);
+    let Some((at, own)) = current.and_then(|at| Some((at, row(at)?))) else {
+        // Left and Right are not the keys of a plain row.
+        return step(key, current, count);
+    };
+    let beside = |index: usize| row(index) == Some(own);
+    match key {
+        "down" => (1..count)
+            .map(|step| (at + step) % count)
+            .find(|&index| !beside(index)),
+        "up" => (1..count)
+            .map(|step| (at + count - step) % count)
+            .find(|&index| !beside(index)),
+        "left" | "right" => {
+            let members: Vec<usize> = (0..count).filter(|&index| beside(index)).collect();
+            let place = members.iter().position(|&index| index == at)?;
+            let next = if key == "left" {
+                place + members.len() - 1
+            } else {
+                place + 1
+            };
+            Some(members[next % members.len()])
+        }
+        _ => step(key, current, count),
+    }
+}
+
 /// An open menu's focus bookkeeping between frames.
 pub(crate) struct MenuFocus {
     pub(crate) container: FocusHandle,
@@ -460,7 +529,7 @@ pub(crate) fn list_key_down(
     if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
         return false;
     }
-    if let Some(index) = step(key, current, items.len()) {
+    if let Some(index) = step_in_rows(key, current, &registry.rows()) {
         window.focus(&items[index], cx);
         return true;
     }
@@ -506,6 +575,47 @@ mod tests {
         assert_eq!(step("end", Some(1), 3), Some(2));
         assert_eq!(step("left", Some(1), 3), None);
         assert_eq!(step("down", None, 0), None);
+    }
+
+    /// The menu of a tab in the client: Down from "Pin tab" lands on the first flag and the
+    /// next Down on "Split right"; Up from "Split right" lands on the last choice of the row
+    /// and the next Up on "Pin tab"; Left and Right go round the row.
+    #[test]
+    fn a_row_of_choices_is_one_stop_for_up_and_down_and_walked_by_left_and_right() {
+        // Pin tab, three flags, Split right.
+        let rows = [None, Some("flags"), Some("flags"), Some("flags"), None];
+        assert_eq!(step_in_rows("down", Some(0), &rows), Some(1));
+        assert_eq!(step_in_rows("down", Some(1), &rows), Some(4));
+        assert_eq!(step_in_rows("down", Some(2), &rows), Some(4));
+        assert_eq!(step_in_rows("up", Some(4), &rows), Some(3));
+        assert_eq!(step_in_rows("up", Some(3), &rows), Some(0));
+        assert_eq!(step_in_rows("up", Some(2), &rows), Some(0));
+        assert_eq!(step_in_rows("right", Some(1), &rows), Some(2));
+        assert_eq!(step_in_rows("right", Some(3), &rows), Some(1));
+        assert_eq!(step_in_rows("left", Some(1), &rows), Some(3));
+        assert_eq!(step_in_rows("left", Some(2), &rows), Some(1));
+        assert_eq!(step_in_rows("home", Some(2), &rows), Some(0));
+        assert_eq!(step_in_rows("end", Some(2), &rows), Some(4));
+        // A plain item keeps Left and Right for whoever wants them (a submenu).
+        assert_eq!(step_in_rows("right", Some(0), &rows), None);
+        assert_eq!(step_in_rows("left", Some(4), &rows), None);
+        assert_eq!(step_in_rows("down", Some(4), &rows), Some(0));
+        assert_eq!(step_in_rows("up", Some(0), &rows), Some(4));
+        // A row at the end of its list: Down leaves it for the first item.
+        let ends = [None, Some("a"), Some("a")];
+        assert_eq!(step_in_rows("down", Some(1), &ends), Some(0));
+        assert_eq!(step_in_rows("up", Some(0), &ends), Some(2));
+        // A list that is one row has nowhere to go up or down.
+        let only = [Some("a"), Some("a")];
+        assert_eq!(step_in_rows("down", Some(0), &only), None);
+        assert_eq!(step_in_rows("right", Some(1), &only), Some(0));
+        // Two rows, one after the other, are two stops.
+        let two = [Some("a"), Some("a"), Some("b"), Some("b")];
+        assert_eq!(step_in_rows("down", Some(0), &two), Some(2));
+        assert_eq!(step_in_rows("up", Some(3), &two), Some(1));
+        // Nothing has the keyboard yet: as in a plain list.
+        assert_eq!(step_in_rows::<&str>("down", None, &rows), Some(0));
+        assert_eq!(step_in_rows::<&str>("down", None, &[]), None);
     }
 
     #[test]

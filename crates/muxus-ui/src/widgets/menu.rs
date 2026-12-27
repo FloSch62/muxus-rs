@@ -28,7 +28,9 @@ use crate::color::alpha;
 use crate::icon::{SMALL, icon};
 use crate::label::label;
 use crate::theme::{ActiveTheme, Theme, fonts, menu_text};
-use crate::widgets::menu_keyboard::{MENU_KEY_CONTEXT, MenuFocus, MenuScope, register_item};
+use crate::widgets::menu_keyboard::{
+    MENU_KEY_CONTEXT, MenuFocus, MenuScope, register_choice, register_item,
+};
 use crate::widgets::typography::{VariantExt, body2, text};
 
 /// The padding around the rows of a menu (`MuiList`, role `menu`).
@@ -836,6 +838,92 @@ impl MenuItem {
         BuiltItem {
             item,
             focus: keyboard,
+        }
+    }
+}
+
+/// A choice of a menu that is not a row of its own: one of several that stand side by side
+/// (the color flags in the menu of a tab, each a `MenuItem` in one `li`), or a drawing with
+/// its name (a pane layout). It is an item of its menu all the same: the arrows reach it,
+/// Enter and Space choose it. Its look is its owner's: [`MenuChoice::content`] fills the box
+/// that takes the pointer and the keyboard, and is told whether the keyboard is on it.
+#[derive(IntoElement)]
+pub struct MenuChoice {
+    id: ElementId,
+    label: SharedString,
+    row: Option<ElementId>,
+    on_click: Option<Handler>,
+    content: Option<ChoiceContent>,
+}
+
+type ChoiceContent = Box<dyn FnOnce(gpui_kit::Stateful<Div>, bool) -> AnyElement>;
+
+impl MenuChoice {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            label: SharedString::default(),
+            row: None,
+            on_click: None,
+            content: None,
+        }
+    }
+
+    /// The text typing finds the choice by (`MenuList` reads an item's own text: a choice
+    /// that shows a picture alone has none and is never found).
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// The choice stands in a row with the others of `row`: Up and Down take the row as one
+    /// stop of the list, Left and Right walk it.
+    pub fn in_row(mut self, row: impl Into<ElementId>) -> Self {
+        self.row = Some(row.into());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// What the choice shows: the box that takes the pointer and the keyboard, to be given
+    /// its size and its children, and whether the keyboard is on it for all to see
+    /// (`.Mui-focusVisible`).
+    pub fn content<E: IntoElement>(
+        mut self,
+        content: impl FnOnce(gpui_kit::Stateful<Div>, bool) -> E + 'static,
+    ) -> Self {
+        self.content = Some(Box::new(move |choice, shown| {
+            content(choice, shown).into_any_element()
+        }));
+        self
+    }
+}
+
+impl RenderOnce for MenuChoice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // An item of the menu being laid out, in its place among the others.
+        let keyboard = register_choice(&self.id, &self.label, self.row.as_ref(), cx);
+        let shown = keyboard
+            .as_ref()
+            .is_some_and(|focus| crate::widgets::focus::focus_visible(focus, window));
+        let mut choice = div().id(self.id).cursor_pointer();
+        if let Some(focus) = &keyboard {
+            choice = choice.track_focus(focus);
+        }
+        if let Some(handler) = self.on_click {
+            choice = choice
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |event, window, cx| handler(event, window, cx));
+        }
+        match self.content {
+            Some(content) => content(choice, shown),
+            None => choice.into_any_element(),
         }
     }
 }

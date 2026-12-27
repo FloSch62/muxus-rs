@@ -41,7 +41,7 @@ pub use button::{Button, ButtonColor, ButtonVariant, IconButton};
 pub use controls::{Checkbox, Switch};
 pub use dialog::{Dialog, DialogWidth};
 pub use display::{Alert, Chip};
-pub use menu::MenuItem;
+pub use menu::{MenuChoice, MenuItem};
 pub use meter::{UsageLevel, usage_meter};
 pub use pane_notice::pane_notice;
 pub use panel_header::{PanelHeader, panel_fill_button, panel_header_button};
