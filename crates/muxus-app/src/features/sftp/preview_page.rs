@@ -13,18 +13,20 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use muxus_core::api::{LocalOpenTarget, SftpEntryType};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_ui::color::hex;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, DevicePixels, Entity, FontWeight, Image,
-    ImageFormat, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, ParsedSvg,
-    Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, SvgSize, Task, Window, canvas, div, fill, img, point, px, size,
+    AnyElement, App, AppContext, Bounds, Context, DevicePixels, Entity, Font, FontFeatures,
+    FontStyle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, ParsedSvg, Pixels, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, SvgSize, Task,
+    TextRun, Window, canvas, div, fill, img, point, px, size,
 };
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
@@ -226,6 +228,57 @@ impl From<Decoded> for Picture {
     }
 }
 
+/// The lines a text takes in a width, broken where the engine breaks it: between words, the
+/// space at the end of a line hanging over its edge, and inside a word only where the word
+/// alone is too long for a line (`overflowWrap: 'anywhere'`).
+fn broken(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let longer = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if measure(&longer) <= width {
+            line = longer;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        line = word.to_string();
+        while measure(&line) > width {
+            // As many of its letters as fit, and one at least.
+            let fits = line
+                .char_indices()
+                .map(|(at, letter)| at + letter.len_utf8())
+                .take_while(|end| measure(&line[..*end]) <= width)
+                .last();
+            let end = fits.unwrap_or_else(|| line.chars().next().map_or(0, char::len_utf8));
+            if end == 0 || end >= line.len() {
+                break;
+            }
+            let rest = line.split_off(end);
+            lines.push(std::mem::replace(&mut line, rest));
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+/// The first of Chromium's standard fonts that this system has.
+fn standard_font(window: &Window) -> Option<SharedString> {
+    static FOUND: OnceLock<Option<&'static str>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let have = window.text_system().all_font_names();
+        STANDARD_FONTS
+            .into_iter()
+            .find(|family| have.iter().any(|name| name == family))
+    });
+    found.map(SharedString::from)
+}
+
 /// How large a picture is drawn while it is made to fit: never larger than it is, and
 /// within the room.
 fn fitted(natural: (u32, u32), room: (f32, f32)) -> (f32, f32) {
@@ -243,6 +296,8 @@ pub struct Typeface {
     pub family: SharedString,
     pub weight: f32,
     pub italic: bool,
+    /// The signs of the page's lines that the font has none for.
+    pub lacks: Arc<BTreeSet<char>>,
 }
 
 /// A font file as the text system reads it: a WOFF or WOFF2 file is unpacked into the
@@ -264,6 +319,14 @@ pub fn typeface(bytes: &[u8]) -> Option<Typeface> {
         family: font_family(&face)?.into(),
         weight: f32::from(face.weight().to_number()),
         italic: face.is_italic(),
+        lacks: Arc::new(
+            SPECIMEN_GLYPHS
+                .iter()
+                .chain([&SPECIMEN_LINE])
+                .flat_map(|line| line.chars())
+                .filter(|sign| face.glyph_index(*sign).is_none())
+                .collect(),
+        ),
     })
 }
 
@@ -294,6 +357,16 @@ fn font_family(face: &ttf_parser::Face<'_>) -> Option<String> {
 /// The room left around a picture that is made to fit.
 const PICTURE_MARGIN: f32 = 16.;
 
+/// Chromium's standard font (`Times New Roman`, on macOS `Times`) and the fonts a Linux
+/// system has in its place.
+const STANDARD_FONTS: [&str; 6] = [
+    "Times New Roman",
+    "Times",
+    "Liberation Serif",
+    "Tinos",
+    "Nimbus Roman",
+    "DejaVu Serif",
+];
 const SPECIMEN_SIZES: [f32; 5] = [48., 32., 24., 18., 14.];
 const SPECIMEN_LINE: &str = "The quick brown fox jumps over the lazy dog";
 const SPECIMEN_GLYPHS: [&str; 3] = [
@@ -1099,17 +1172,107 @@ impl FilePreviewPage {
         frame.child(shown).into_any_element()
     }
 
-    fn render_typeface(&self, face: Typeface, theme: &Theme) -> AnyElement {
+    fn render_typeface(
+        &self,
+        face: Typeface,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = theme.palette;
-        let lettered = |size: f32, line_height: f32, text: &'static str| {
-            let line = div()
-                .font_family(face.family.clone())
-                .font_weight(FontWeight(face.weight))
+        // How far below the top of its line a line of text has its baseline: the leading
+        // split evenly, the font's ascent and descent in whole pixels as the engine has them.
+        let baseline = |font: &Font, size: f32, line_height: f32| {
+            let system = window.text_system();
+            let id = system.resolve_font(font);
+            let ascent = f32::from(system.ascent(id, px(size))).round();
+            // Below the baseline, which some platforms say as a number below nought.
+            let descent = f32::from(system.descent(id, px(size))).abs().round();
+            (ascent + (line_height - ascent - descent) / 2.).floor()
+        };
+        let sample = Font {
+            family: face.family.clone(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight(face.weight),
+            style: if face.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+        };
+        let small = Font {
+            family: fonts::UI.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        };
+        // The page's room, once it is known: the lines are broken here, as the engine
+        // breaks them, and each is drawn as one.
+        let room = self
+            .room
+            .get()
+            .map(|room| f32::from(room.size.width) - 2. * 24.);
+        // What the file has no sign for is written in the engine's own font, upright and
+        // of normal weight: the renderer would take a font of its own choosing, and asks
+        // nobody for a sign below 128.
+        let standard = standard_font(window).map(|family| Font {
+            family,
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        });
+        let runs = |text: &str| {
+            let mut runs: Vec<TextRun> = Vec::new();
+            let mut before = None;
+            for sign in text.chars() {
+                let other = standard.as_ref().filter(|_| face.lacks.contains(&sign));
+                match runs.last_mut() {
+                    Some(run) if before == Some(other.is_some()) => run.len += sign.len_utf8(),
+                    _ => runs.push(TextRun {
+                        len: sign.len_utf8(),
+                        font: other.unwrap_or(&sample).clone(),
+                        color: p.text.primary,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }),
+                }
+                before = Some(other.is_some());
+            }
+            runs
+        };
+        let lettered = |size: f32, line_height: f32, text: &'static str, less: f32| {
+            let wide = |text: &str| {
+                let line = window.text_system().shape_line(
+                    SharedString::from(text.to_string()),
+                    px(size),
+                    &runs(text),
+                    None,
+                );
+                f32::from(line.width)
+            };
+            let lines = match room {
+                Some(room) => broken(text, room - less, wide),
+                None => vec![text.to_string()],
+            };
+            div()
+                .flex()
+                .flex_col()
+                .font(sample.clone())
                 .text_size(px(size))
                 .line_height(px(line_height))
-                .child(text);
-            if face.italic { line.italic() } else { line }
+                .whitespace_nowrap()
+                .children(lines.into_iter().map(|line| {
+                    let runs = runs(&line);
+                    div().child(StyledText::new(line).with_runs(runs))
+                }))
         };
+        let probe = self.room.clone();
+        let was = probe.get().map(|room| room.size);
+        let entity = cx.entity().downgrade();
         let caption = theme.typography.caption;
         let mut page = div()
             .id("preview-typeface")
@@ -1119,28 +1282,61 @@ impl FilePreviewPage {
             .min_h_0()
             .overflow_y_scroll()
             .p(px(24.))
-            .text_color(p.text.primary);
+            .text_color(p.text.primary)
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        probe.set(Some(bounds));
+                        if was != Some(bounds.size) {
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         for line in SPECIMEN_GLYPHS {
-            page = page.child(lettered(22., 33., line));
+            page = page.child(lettered(22., 33., line, 0.));
         }
         let mut sizes = div().mt(px(24.)).flex().flex_col();
         for size in SPECIMEN_SIZES {
+            // `alignItems: 'baseline'`: the first lines of the two stand on one line, so the
+            // one whose baseline is higher moves down by the difference. A line too long for
+            // the page goes on below (`overflowWrap: 'anywhere'`).
+            let down = baseline(&sample, size, size * 1.25)
+                - baseline(&small, caption.size, caption.line_height);
             sizes = sizes.child(
                 div()
                     .flex()
-                    .items_baseline()
+                    .items_start()
                     .gap(px(16.))
                     .mb(px(8.))
                     .child(
-                        div().w(px(28.)).flex_none().flex().justify_end().child(
-                            label(format!("{size}"))
-                                .size(caption.size)
-                                .line_height(caption.line_height)
-                                .color(p.text.disabled)
-                                .no_truncate(),
-                        ),
+                        div()
+                            .mt(px(down.max(0.)))
+                            .w(px(28.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                label(format!("{size}"))
+                                    .size(caption.size)
+                                    .line_height(caption.line_height)
+                                    .color(p.text.disabled)
+                                    .no_truncate(),
+                            ),
                     )
-                    .child(lettered(size, size * 1.25, SPECIMEN_LINE)),
+                    .child(
+                        lettered(size, size * 1.25, SPECIMEN_LINE, 28. + 16.)
+                            .mt(px((-down).max(0.)))
+                            .flex_1()
+                            .min_w_0(),
+                    ),
             );
         }
         page.child(sizes).into_any_element()
@@ -1398,7 +1594,7 @@ impl Render for FilePreviewPage {
                 }))
                 .into_any_element(),
             Shown::Picture(picture) => self.render_picture(&picture.clone(), window, cx),
-            Shown::Typeface(face) => self.render_typeface(face.clone(), &theme),
+            Shown::Typeface(face) => self.render_typeface(face.clone(), &theme, window, cx),
             Shown::Document(reader) => div()
                 .flex()
                 .flex_1()
@@ -1449,6 +1645,23 @@ mod tests {
         assert!(!stands_in_for(None));
     }
 
+    /// No test of the client's: the engine breaks the lines of its page itself.
+    #[test]
+    fn a_line_is_broken_between_words_and_inside_one_too_long() {
+        let wide = |text: &str| text.chars().count() as f32 * 10.;
+        assert_eq!(broken("The quick brown", 200., wide), ["The quick brown"]);
+        // The space a line ends on hangs over the edge: nine letters fit ninety.
+        assert_eq!(broken("The quick brown", 90., wide), ["The quick", "brown"]);
+        assert_eq!(
+            broken("The quick brown", 89., wide),
+            ["The", "quick", "brown"]
+        );
+        // A word alone on its line and still too long goes on below, wherever it must.
+        assert_eq!(broken("The quick", 30., wide), ["The", "qui", "ck"]);
+        assert_eq!(broken("ab", 5., wide), ["a", "b"]);
+        assert_eq!(broken("", 5., wide), [""]);
+    }
+
     #[test]
     fn reads_a_picture_with_its_size_and_nothing_from_what_is_none() {
         let mut png = Vec::new();
@@ -1484,6 +1697,8 @@ mod tests {
         let regular = typeface(&std::fs::read(fonts.join("Inter-400.ttf")).unwrap()).unwrap();
         assert_eq!(regular.family.as_ref(), "Inter");
         assert_eq!((regular.weight, regular.italic), (400., false));
+        // It has every sign of the page's lines.
+        assert!(regular.lacks.is_empty());
         let slanted =
             typeface(&std::fs::read(fonts.join("JetBrainsMono-700-Italic.ttf")).unwrap()).unwrap();
         assert_eq!(slanted.family.as_ref(), "JetBrains Mono");
@@ -1547,6 +1762,8 @@ mod tests {
         let font = font_bytes(&packed).expect("a WOFF2 file");
         let face = typeface(&font).expect("the font inside");
         assert_eq!(face.family.as_ref(), "Muxus Box Drawing");
+        // A font of lines and corners has no letter of the page's lines.
+        assert!(SPECIMEN_LINE.chars().all(|sign| face.lacks.contains(&sign)));
         // The same font as a WOFF: its tables deflated.
         let wrapped = woff(&font);
         assert!(wrapped.len() < font.len());
