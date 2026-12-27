@@ -332,6 +332,7 @@ pub struct Button {
     end_icon_turned: bool,
     mono: bool,
     flat: bool,
+    min_height: Option<f32>,
 }
 
 impl Button {
@@ -362,6 +363,7 @@ impl Button {
             end_icon_turned: false,
             mono: false,
             flat: false,
+            min_height: None,
         }
     }
 
@@ -412,6 +414,12 @@ impl Button {
     /// `sx={{ px }}` in px, replacing the size's padding.
     pub fn padding_x(mut self, padding: f32) -> Self {
         self.padding_x = Some(padding);
+        self
+    }
+
+    /// `sx={{ minHeight }}` in px: the button is at least that tall, its label in the middle.
+    pub fn min_height(mut self, height: f32) -> Self {
+        self.min_height = Some(height);
         self
     }
 
@@ -594,6 +602,9 @@ impl RenderOnce for Button {
             .py(px(pad_y));
         if self.full_width {
             button = button.w(relative(1.));
+        }
+        if let Some(height) = self.min_height {
+            button = button.min_h(px(height));
         }
         if let Some(bg) = bg {
             button = button.bg(bg);
