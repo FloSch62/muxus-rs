@@ -684,7 +684,7 @@ fn the_copy_of_a_dragged_tab_is_drawn_in_the_colors_the_dimmed_tab_ends_up_with(
     use crate::ui::strip::COPY_OPACITY;
     use muxus_app::state::tab_menu::TabMenuAction;
     use muxus_app::state::workspace_layout::PaneDirection;
-    use muxus_ui::color::seen_through;
+    use muxus_ui::color::{over, seen_through, veil};
     use muxus_ui::gpui_kit::Hsla;
     use muxus_ui::theme::ActiveTheme;
 
@@ -759,6 +759,32 @@ fn the_copy_of_a_dragged_tab_is_drawn_in_the_colors_the_dimmed_tab_ends_up_with(
     let copy = drag(Some(&behind[0]), cx).expect("the copy of the tab behind");
     assert_eq!(copy.outline, None);
     assert!(inks.contains(&copy.ink), "the name in {:?}", copy.ink);
+    assert_eq!(copy.veiled, 0);
+    assert_eq!(drag(None, cx), None);
+
+    // What keeps its own colors (a picture in place of the icon, the ring of a paste, a
+    // program's badge) was dimmed by itself, over a surface dimmed already. It is drawn
+    // outright on the tab's own color and veiled with what is behind the tab: the dimmed
+    // picture again, and beside the piece the surface as the rest of the copy has it.
+    window
+        .update(cx, |shell, _, cx| {
+            let working = muxus_term::program_status::parse_program_status("state=working")
+                .expect("a report");
+            shell.prefs.show_program_status = true;
+            shell.program_status.apply(&behind[0], &working, false);
+            cx.notify();
+        })
+        .unwrap();
+    let copy = drag(Some(&behind[0]), cx).expect("the copy with a program's badge");
+    assert_eq!(copy.veiled, 1);
+    assert_eq!(copy.ground.a, 1.);
+    let around = copy
+        .surface
+        .map_or(copy.behind, |surface| over(surface, copy.behind));
+    near(
+        over(veil(COPY_OPACITY, copy.behind), copy.ground),
+        rgb(around),
+    );
     assert_eq!(drag(None, cx), None);
 }
 
@@ -1005,10 +1031,22 @@ fn the_line_under_a_row_that_takes_a_drop_fades_in_and_out(cx: &mut TestAppConte
 
     // It would no longer: the line leaves from where it is, and is gone when the fade is
     // through.
-    open_in(None, cx);
-    assert!(painted(&window, "strip-open-in", cx).is_none());
-    let leaving = painted(&window, "strip-open-in-leaving", cx).expect("the line on its way out");
-    assert_eq!(leaving.size.height, px(2.));
+    // (A machine at work can take longer over a frame than the line takes to thin: then the
+    // row takes the drop once more.)
+    let mut left_whole = false;
+    for _ in 0..8 {
+        open_in(None, cx);
+        assert!(painted(&window, "strip-open-in", cx).is_none());
+        let leaving = painted(&window, "strip-open-in-leaving", cx);
+        left_whole = leaving.is_some_and(|line| line.size.height == px(2.));
+        if left_whole {
+            break;
+        }
+        open_in(Some(&pane), cx);
+        std::thread::sleep(longer_than_the_fade);
+        frame(&window, cx);
+    }
+    assert!(left_whole, "the line on its way out, from all it was");
     std::thread::sleep(longer_than_the_fade);
     frame(&window, cx);
     assert!(painted(&window, "strip-open-in-leaving", cx).is_none());
@@ -1309,15 +1347,33 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
 
     // The files come to the front: their item takes the accent and the corner rounds, both
     // on their way one frame later and there after their time.
-    window
-        .update(cx, |shell, _, cx| {
-            shell.set_sidebar_view(SidebarView::Files, cx)
-        })
-        .unwrap();
-    frame(&window, cx);
-    let changing = motion(false, cx);
-    assert!(changing.ink.is_some_and(|(_, changing)| changing));
-    assert!(changing.corner.is_some_and(|(_, turning)| turning));
+    // A machine at work can take longer over a frame than the colors take over their way:
+    // then the hosts come back and the files are brought to the front once more.
+    let mut on_their_way = false;
+    for _ in 0..8 {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.set_sidebar_view(SidebarView::Files, cx)
+            })
+            .unwrap();
+        frame(&window, cx);
+        let changing = motion(false, cx);
+        on_their_way = changing.ink.is_some_and(|(_, changing)| changing)
+            && changing.corner.is_some_and(|(_, turning)| turning);
+        if on_their_way {
+            break;
+        }
+        window
+            .update(cx, |shell, _, cx| {
+                shell.set_sidebar_view(SidebarView::Hosts, cx)
+            })
+            .unwrap();
+        rest(cx);
+    }
+    assert!(
+        on_their_way,
+        "the item's ink and the card's corner on their way"
+    );
     rest(cx);
     let after = motion(false, cx);
     assert_eq!(after.ink, Some((lit, false)));

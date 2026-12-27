@@ -27,7 +27,7 @@ use muxus_app::state::tab_strip::{
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab, tabs_in_order};
 use muxus_app::state::workspace_layout::{PaneDirection, PaneNode, flatten_pane_layout};
-use muxus_ui::color::{alpha, seen_through, try_hex};
+use muxus_ui::color::{alpha, over, seen_through, try_hex, veil};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, ClickEvent, Context,
@@ -418,6 +418,10 @@ pub(crate) struct CopyDrawn {
     pub surface: Option<Hsla>,
     pub outline: Option<Hsla>,
     pub shadow: Option<Hsla>,
+    /// The tab's own color over what is behind it: what its veiled pieces are drawn on.
+    pub ground: Hsla,
+    /// How many pieces that keep their own colors were drawn under a veil.
+    pub veiled: usize,
 }
 
 /// A 1px line inside the edge of a tab (`outline: 1px solid; outline-offset: -1px`).
@@ -1087,9 +1091,21 @@ impl AppShell {
         // lies under something else shows through it: the name on the surface came out
         // darker than the client's. So the copy is not dimmed at all: each of its colors is
         // the one that picture ends up with over what is behind the tab, its row or its
-        // group (`seen_through`). Only what is a picture already is dimmed by itself.
+        // group (`seen_through`). What keeps its own colors (a picture in place of the icon,
+        // the ring of a paste, a program's badge) is drawn outright on the tab's own color
+        // and veiled (`veil`), which comes to the same.
         let copy = self.tab_motion.dragging.as_deref() == Some(tab.id.as_str());
         let behind = look.group_bg.unwrap_or(p.sidebar);
+        let hover_bg = surface.hover_bg.map(rest);
+        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`), or
+        // was when it took the tab along (`TabMotion::holds`).
+        let held = self.tab_motion.holds(&tab.id);
+        // The surface the tab wears, and the color it has by itself over what is behind it.
+        let surface_worn = match hover_bg {
+            Some(bg) if held => Some(bg),
+            _ => surface.paints_bg.then(|| rest(surface.bg)),
+        };
+        let ground = surface_worn.map_or(behind, |worn| over(worn, behind));
         let dim = move |color: Hsla| {
             if copy {
                 seen_through(color, COPY_OPACITY, behind)
@@ -1097,13 +1113,19 @@ impl AppShell {
                 color
             }
         };
-        let whole = move |part: AnyElement| {
+        #[cfg(test)]
+        let veiled = std::cell::Cell::new(0);
+        let whole = |part: AnyElement| {
             if copy {
+                #[cfg(test)]
+                veiled.set(veiled.get() + 1);
                 div()
+                    .relative()
                     .flex()
                     .flex_none()
-                    .opacity(COPY_OPACITY)
+                    .bg(ground)
                     .child(part)
+                    .child(div().absolute().inset_0().bg(veil(COPY_OPACITY, behind)))
                     .into_any_element()
             } else {
                 part
@@ -1269,10 +1291,6 @@ impl AppShell {
             Some((left, right)) => (over(true), over(left), over(right)),
             None => (over(false), over(false), over(false)),
         };
-        let hover_bg = surface.hover_bg.map(rest);
-        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`), or
-        // was when it took the tab along (`TabMotion::holds`).
-        let held = self.tab_motion.holds(&tab.id);
         let pointed = held || self.strip.is_hovered(&tab.id);
         // Its menu is open (`aria-expanded`), or (`tabLinksSx`) it is the tab of a pane on
         // screen and the pointer is on either of the two: the pane's sheet is outlined with it.
@@ -1572,16 +1590,14 @@ impl AppShell {
         // way browser tabs behave.
         #[cfg(test)]
         if copy {
-            let surface_drawn = match hover_bg {
-                Some(bg) if held => Some(bg),
-                _ => surface.paints_bg.then(|| rest(surface.bg)),
-            };
             self.strip.copy_drawn.set(Some(CopyDrawn {
                 behind,
                 ink,
-                surface: surface_drawn.map(dim),
+                surface: surface_worn.map(dim),
                 outline: ringed.then(|| dim(p.primary.main)),
                 shadow: surface.shadow.filter(|_| look.tile.is_none()).map(dim),
+                ground,
+                veiled: veiled.get(),
             }));
         }
 
