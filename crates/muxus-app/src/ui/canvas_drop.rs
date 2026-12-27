@@ -790,7 +790,7 @@ impl AppShell {
         cx.spawn(async move |_, cx| {
             let pause = cx.background_executor().timer(Duration::from_millis(300));
             pause.await;
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 for window in cx.windows() {
                     let _ = window.update(cx, |_, window, cx| window.blur(cx));
                 }

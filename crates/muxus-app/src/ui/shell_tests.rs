@@ -5784,8 +5784,10 @@ mod drops {
         let [a] = idle_tabs(&window, cx);
         let key = window
             .update(cx, |shell, _, cx| {
-                let mut catalog = Catalog::default();
-                catalog.profiles = vec![saved_page()];
+                let catalog = Catalog {
+                    profiles: vec![saved_page()],
+                    ..Default::default()
+                };
                 shell.set_catalog(catalog, cx);
                 ManagedHost::profile(saved_page()).key()
             })
