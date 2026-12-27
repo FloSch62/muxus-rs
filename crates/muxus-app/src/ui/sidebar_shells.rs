@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use indexmap::IndexMap;
+use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkState};
 use muxus_app::hosts::wsl::{
-    WslHostPlacementChange, WslListing, launcher_tooltip, place_wsl_hosts, wsl_folder_changes,
-    wsl_order_changes, wsl_run_label, wsl_shell_launchers, wsl_stop_question,
+    WslHostPlacementChange, WslListing, is_wsl_host_key, launcher_tooltip, place_wsl_hosts,
+    wsl_folder_changes, wsl_order_changes, wsl_run_label, wsl_shell_launchers, wsl_stop_question,
 };
 use muxus_app::hosts::{ManagedHost, managed::managed_host_ref};
 use muxus_app::sidebar::folder_mutations::FolderMove;
@@ -33,7 +34,10 @@ use muxus_app::sidebar::row_clicks::click_opens_row;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
 use crate::ui::shell::AppShell;
-use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, label_text, row_shell};
+use crate::ui::sidebar::{
+    SessionSidebar, SidebarAction, SidebarEvent, label_text, now_ms, row_shell,
+};
+use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::sidebar_menus::SidebarMenu;
 use crate::ui::sidebar_rows::row_action;
 
@@ -309,6 +313,11 @@ impl SessionSidebar {
         self.local_shells.icons()
     }
 
+    /// The distributions were read at least once.
+    pub fn wsl_read(&self) -> bool {
+        self.local_shells.read_at.is_some()
+    }
+
     /// The window came to the front: the distributions are read again unless they were
     /// read a moment ago (`refetchOnWindowFocus` with `staleTime`). Only Windows has any.
     pub(crate) fn window_activated(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -484,6 +493,9 @@ impl AppShell {
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_local_shell_prefs(saved, show_wsl, placement, cx)
         });
+        // The rows the distributions have, and whether workloads are looked for, are of
+        // the preferences too.
+        self.follow_wsl(cx);
     }
 
     /// Read the installed WSL distributions, and again every while (only Windows has any).
@@ -529,7 +541,50 @@ impl AppShell {
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_wsl_distributions(distributions, cx)
         });
+        self.follow_wsl(cx);
         cx.notify();
+    }
+
+    /// WSL distributions, as they start and stop (the WSL effect of
+    /// `useEnvironmentDiscovery`): what one runs is read when it is first seen to run, and
+    /// what was known of one that stopped, was removed or lost its row is dropped.
+    fn follow_wsl(&mut self, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.read(cx);
+        // Nothing is known before the first answer.
+        if !sidebar.wsl_read() {
+            return;
+        }
+        let listing = sidebar.wsl_listing();
+        let distributions = listing.distributions.clone();
+        let listed: Vec<_> = listing.launcher_hosts.values().cloned().collect();
+        let discover = self.prefs.discover_environments;
+        let Some(hub) = self.environments_hub(cx) else {
+            return;
+        };
+        let followed = hub.update(cx, |hub, cx| {
+            hub.follow_wsl(&distributions, &listed, discover, cx)
+        });
+        let kept = kept_hosts(cx);
+        let now = now_ms();
+        let mut changed = false;
+        for key in &followed.stopped {
+            // Nothing it kept running is left, and nothing of it can be read.
+            changed |= kept.stopped(key, now);
+            if kept.hosts.contains_key(key) {
+                changed |= kept.set_link(key, KeptLink::of(KeptLinkState::Offline));
+            }
+        }
+        for key in kept.order.clone() {
+            if is_wsl_host_key(&key) && !followed.installed.contains(&key) {
+                changed |= kept.forget(&key);
+            }
+        }
+        // `followed.read`: the distributions first seen to run while workloads are not
+        // looked for. Their sessions are read by whoever reads the sessions hosts keep
+        // (`refreshRex`), which this window does not do yet.
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Every host the lists show: the saved ones, and the WSL distributions
