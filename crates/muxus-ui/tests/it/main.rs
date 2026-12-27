@@ -15,3 +15,4 @@ mod menu_keyboard;
 mod popup_layers;
 mod reveal;
 mod submenu;
+mod tab_regions;

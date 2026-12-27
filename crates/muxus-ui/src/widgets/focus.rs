@@ -16,8 +16,9 @@
 //! as Chrome gives a clicked checkbox the focus.
 
 use gpui_kit::{
-    App, Div, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    MouseButton, NoAction, RenderOnce, Stateful, StatefulInteractiveElement, Styled, Window,
+    AnyElement, App, Bounds, Div, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
+    NoAction, Pixels, RenderOnce, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::color::{alpha, over};
@@ -165,6 +166,78 @@ pub fn tab_order<E: InteractiveElement>(element: E) -> E {
         .key_context(WINDOW_KEY_CONTEXT)
         .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
         .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+}
+
+/// `child` with its tab stops at `place` among the parts of a window, wherever it is
+/// painted: Tab walks a page in the order of its document, and a part drawn over the others
+/// (so painted after them) may come before them there. The parts are walked by ascending
+/// `place`, each in its own paint order; give every part of the window a negative one, and
+/// what is painted without one (menus, dialogs, notices: the end of a page's body) comes
+/// after them all. What a part defers (a list that opens over the window) is painted
+/// outside it and is walked with those.
+///
+/// The box is the child's: it is laid out as if it stood there alone, and nothing of it
+/// takes the keyboard that did not before.
+pub fn tab_region(place: isize, child: impl IntoElement) -> TabRegion {
+    TabRegion {
+        place,
+        child: child.into_any_element(),
+    }
+}
+
+/// See [`tab_region`].
+pub struct TabRegion {
+    place: isize,
+    child: AnyElement,
+}
+
+impl Element for TabRegion {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Tab stops are noted as they are painted.
+        window.with_tab_group(Some(self.place), |window| self.child.paint(window, cx));
+    }
 }
 
 /// MUI's `FocusTrap` around a modal's paper: when it opens, the focus moves
