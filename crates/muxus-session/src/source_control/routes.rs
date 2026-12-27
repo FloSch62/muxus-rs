@@ -22,7 +22,7 @@ use muxus_core::source_control::{
     SourceControlStatusResponse, SourceControlTarget, is_git_hash,
 };
 
-use super::{ConnectionSources, SourceControl, local_script_runner, wsl_script_runner};
+use super::{ConnectionSources, SourceControl, local_script_runner, wsl_script_runner_through};
 use crate::backend::{Backend, Shared};
 use crate::error::{ApiError, ApiResult};
 
@@ -116,13 +116,13 @@ pub(crate) fn source_control(shared: &Arc<Shared>) -> SourceControl {
     SourceControl::with_runners(
         Arc::new(ConnectionSources::new(
             shared.connections.clone(),
-            state.clone(),
+            shared.wsl.clone(),
         )),
         local_script_runner(move || {
             let shared = environment.clone();
             async move { Some(shared.local_environment_when_read().await.vars) }
         }),
-        wsl_script_runner(),
+        wsl_script_runner_through(shared.wsl.program().to_string()),
     )
     .sharing(state)
 }

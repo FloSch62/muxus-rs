@@ -160,6 +160,11 @@ impl WslHosts {
             .ok()
     }
 
+    /// The `wsl.exe` everything in a distribution is run through.
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
     /// The installed distributions, and which of them run.
     pub async fn list(&self) -> Vec<WslDistribution> {
         self.ask(WslDistributions::list).await.unwrap_or_default()

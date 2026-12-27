@@ -857,3 +857,86 @@ async fn keeps_a_distribution_running_for_the_tmux_sessions_in_it() {
     assert_eq!(lab.listed().await[1].sessions, None);
     lab.sandbox.stop().await;
 }
+
+// --- source control in a distribution -----------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_a_repository_with_the_git_of_its_distribution_and_leaves_a_stopped_one_alone() {
+    use muxus_core::source_control::{SourceControlStatusResponse, SourceControlTarget};
+
+    let git = |home: &Path, cwd: &Path, args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output();
+        done.is_ok_and(|output| output.status.success())
+    };
+    let scratch = tempfile::tempdir().expect("a folder");
+    let home = std::fs::canonicalize(scratch.path()).expect("real path");
+    if !git(&home, &home, &["--version"]) {
+        eprintln!("no git on this computer: skipped");
+        return;
+    }
+    let repo = home.join("work").join("edge");
+    std::fs::create_dir_all(&repo).expect("a folder");
+    assert!(git(&home, &repo, &["init", "-q", "-b", "main"]));
+    assert!(git(
+        &home,
+        &repo,
+        &["config", "user.email", "test@example.com"]
+    ));
+    assert!(git(&home, &repo, &["config", "user.name", "Test"]));
+    std::fs::write(repo.join("README.md"), "# edge\n").expect("written");
+    assert!(git(&home, &repo, &["add", "."]));
+    assert!(git(&home, &repo, &["commit", "-qm", "first"]));
+    std::fs::write(repo.join("notes.txt"), "later\n").expect("written");
+
+    // The distribution's git reads no settings of the person at this computer.
+    let lab = Lab::with(&format!(
+        "HOME='{}'; GIT_CONFIG_GLOBAL=/dev/null; GIT_CONFIG_NOSYSTEM=1\n\
+         export HOME GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM\nexec \"$@\"",
+        home.display()
+    ))
+    .await;
+    let backend = &lab.sandbox.backend;
+    // The folder as Windows knows it: on the share of the distribution.
+    let inside = repo.to_string_lossy().into_owned();
+    let folder = format!("\\\\wsl.localhost\\Lab{}", inside.replace('/', "\\"));
+
+    // Reading git starts no distribution that was stopped.
+    let stopped = backend
+        .source_control_status(SourceControlTarget::Local, vec![folder.clone()], false)
+        .await
+        .expect("answered");
+    assert_eq!(
+        stopped,
+        SourceControlStatusResponse::Unsupported {
+            message: "The WSL distribution “Lab” is stopped.".into()
+        }
+    );
+    assert_eq!(lab.asked(), 0);
+    assert_eq!(lab.wsl.prepared(), 0);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    lab.wsl.runs(&["Lab"]);
+    let status = backend
+        .source_control_status(SourceControlTarget::Local, vec![folder.clone()], false)
+        .await
+        .expect("answered");
+    match status {
+        SourceControlStatusResponse::Ok { repositories, .. } => {
+            assert_eq!(repositories.len(), 1, "{repositories:?}");
+            assert_eq!(repositories[0].root, format!("//wsl.localhost/Lab{inside}"));
+            assert_eq!(repositories[0].folders, [folder]);
+            assert_eq!(repositories[0].head.branch.as_deref(), Some("main"));
+            assert_eq!(repositories[0].changes.len(), 1);
+            assert_eq!(repositories[0].changes[0].path, "notes.txt");
+        }
+        other => panic!("not read: {other:?}"),
+    }
+    assert_eq!(lab.asked(), 1);
+    lab.sandbox.stop().await;
+}

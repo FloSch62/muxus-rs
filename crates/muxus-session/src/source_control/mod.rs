@@ -40,6 +40,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::adapters::ConnectionCommand;
 use crate::error::{ApiError, ApiResult};
 use crate::stats::RemoteCommand;
+use crate::wsl::WslHosts;
 
 use git_script::{
     git_action_script, git_commit_script, git_file_script, git_status_script, parse_git_action,
@@ -252,16 +253,6 @@ pub fn local_shell() -> Option<String> {
     }
 }
 
-/// By full path: the name alone could be another program on the PATH.
-fn wsl_executable() -> String {
-    let root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|root| !root.is_empty())
-        .or_else(|| std::env::var("windir").ok().filter(|root| !root.is_empty()))
-        .unwrap_or_else(|| "C:\\Windows".to_string());
-    win32_join(&[&root, "System32", "wsl.exe"])
-}
-
 async fn run_script_with(
     program: &str,
     args: &[&str],
@@ -343,10 +334,16 @@ where
 /// The distribution's own git: Git for Windows refuses repositories on the WSL share as
 /// another user's.
 pub fn wsl_script_runner() -> WslScriptRunner {
-    Arc::new(|distribution, script, max_bytes, timeout| {
+    wsl_script_runner_through(muxus_local::wsl::system::system_wsl_executable())
+}
+
+/// The same through `program`, the `wsl.exe` a backend was given.
+pub fn wsl_script_runner_through(program: String) -> WslScriptRunner {
+    Arc::new(move |distribution, script, max_bytes, timeout| {
+        let program = program.clone();
         Box::pin(async move {
             Ok(run_script_with(
-                &wsl_executable(),
+                &program,
                 &["-d", &distribution, "--exec", "/bin/sh", "-s"],
                 None,
                 script,
@@ -499,7 +496,6 @@ type Running = Shared<BoxFuture<Result<Arc<Vec<u8>>, RunError>>>;
 pub struct State {
     in_flight: Mutex<HashMap<String, Running>>,
     queues: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    wsl: WslRunning,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -882,13 +878,13 @@ impl RemoteHost for SystemHost {
 /// The live connections of a backend (`sourceControlFor`).
 pub struct ConnectionSources {
     connections: SshConnectionManager,
-    state: Arc<State>,
+    wsl: Arc<WslHosts>,
 }
 
 impl ConnectionSources {
-    /// `state` remembers which WSL distributions run between one reading and the next.
-    pub fn new(connections: SshConnectionManager, state: Arc<State>) -> Self {
-        Self { connections, state }
+    /// `wsl` says which WSL distributions run.
+    pub fn new(connections: SshConnectionManager, wsl: Arc<WslHosts>) -> Self {
+        Self { connections, wsl }
     }
 }
 
@@ -905,88 +901,6 @@ impl SourceControlSources for ConnectionSources {
     }
 
     async fn wsl_running(&self, distribution: &str) -> Option<bool> {
-        self.state.wsl.is_running(distribution).await
+        Some(self.wsl.is_running(distribution).await)
     }
-}
-
-/// How long the list of running distributions is believed.
-const RUNNING_AGE: Duration = Duration::from_millis(1500);
-#[cfg(windows)]
-const WSL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// `WSL_UTF8` is unknown to the wsl.exe Windows itself ships, which writes UTF-16.
-pub fn decode_wsl_output(output: &[u8]) -> String {
-    let text = if output.contains(&0) {
-        let units: Vec<u16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(output).into_owned()
-    };
-    text.strip_prefix('\u{feff}').unwrap_or(&text).to_string()
-}
-
-/// The names `wsl.exe --list --running --quiet` printed, in lower case.
-pub fn parse_running_distributions(output: &str) -> Vec<String> {
-    output
-        .split('\n')
-        .map(|line| js_trim(line).to_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect()
-}
-
-/// Which WSL distributions run, asked without starting any (`WslDistributions.isRunning`).
-#[derive(Default)]
-struct WslRunning {
-    known: tokio::sync::Mutex<Option<(std::time::Instant, Option<Vec<String>>)>>,
-}
-
-impl WslRunning {
-    /// `None` when WSL does not say: the distribution is then taken to run.
-    async fn is_running(&self, distribution: &str) -> Option<bool> {
-        let mut known = self.known.lock().await;
-        let names = match known.as_ref() {
-            Some((at, names)) if at.elapsed() < RUNNING_AGE => names.clone(),
-            _ => {
-                let names = running_distributions().await;
-                *known = Some((std::time::Instant::now(), names.clone()));
-                names
-            }
-        };
-        names.map(|names| names.contains(&distribution.to_lowercase()))
-    }
-}
-
-#[cfg(windows)]
-async fn running_distributions() -> Option<Vec<String>> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = tokio::process::Command::new(wsl_executable());
-    command
-        .args(["--list", "--running", "--quiet"])
-        .env("WSL_UTF8", "1")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .creation_flags(CREATE_NO_WINDOW);
-    let output = tokio::time::timeout(WSL_QUERY_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    // With nothing running it fails and says so in a sentence.
-    match output.status.code()? {
-        0 => Some(parse_running_distributions(&decode_wsl_output(
-            &output.stdout,
-        ))),
-        _ => Some(Vec::new()),
-    }
-}
-
-/// There is no WSL to ask off Windows.
-#[cfg(not(windows))]
-async fn running_distributions() -> Option<Vec<String>> {
-    None
 }
