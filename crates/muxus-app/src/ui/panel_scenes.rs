@@ -15,14 +15,23 @@
 //! - `source-control`: web-01; Source control 450 wide on the repository of the capture. The
 //!   capture also opens a changed file's comparison above the terminal; that is the editor's,
 //!   which is made on the app's backend, and is not part of this scene.
+//!
+//! Two more have no picture in the documentation; they show a tool of a pane both ways:
+//!
+//! - `tool-workloads`: web-01 with its workloads in a pane beside the terminal, under the
+//!   pane's heading, which has the tool's button.
+//! - `tool-workloads-alone`: the same tool in a tab of its own, where no heading is and
+//!   the tool has its title row.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use muxus_app::features::environments::model::{EnvironmentHost, environment_host_for_managed};
 use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
 use muxus_app::hosts::ManagedHost;
-use muxus_app::state::tabs::{TabPatch, TerminalTab};
+use muxus_app::state::pane_actions::{self, ToolSource};
+use muxus_app::state::tabs::{TabPatch, TabStatus, TerminalTab};
 use muxus_app::state::ui::SidebarView;
+use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_core::api::{
     ConnectionInfo, ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType,
 };
@@ -44,7 +53,10 @@ const HOST: &str = "web-01";
 
 /// Whether `scene` is one of this file's.
 pub fn is_panel_scene(scene: &str) -> bool {
-    matches!(scene, "environments" | "tunnels" | "source-control")
+    matches!(
+        scene,
+        "environments" | "tunnels" | "source-control" | "tool-workloads" | "tool-workloads-alone"
+    )
 }
 
 /// What these scenes need of the preferences: the widths the capture opens them with, and
@@ -264,6 +276,65 @@ pub fn show_forwards(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         let tunnels = panel.tunnels().to_vec();
         panel.set_lists(tunnels, vec![web_forward(&conn_id)], vec![connection], cx)
     });
+}
+
+/// A tool of web-01's workloads, beside the terminal or in a tab of its own. A scene dials
+/// nothing, so the pane is told the connection the terminal is on.
+fn open_workloads_tool(shell: &mut AppShell, beside: bool, cx: &mut Context<AppShell>) {
+    let Some(tab) = web_tab(shell) else {
+        return;
+    };
+    let Some(profile) = tab.profile.clone() else {
+        return;
+    };
+    let from = beside.then(|| ToolSource {
+        source: tab.id.clone(),
+        direction: Some(PaneDirection::Right),
+    });
+    let Some(id) = pane_actions::open_tool(
+        &mut shell.tabs,
+        &profile,
+        PaneTool::Workloads,
+        HOST,
+        None,
+        from.as_ref(),
+        None,
+    ) else {
+        return;
+    };
+    if let Some(tool) = shell.tabs.tabs.iter_mut().find(|tool| tool.id == id) {
+        tool.connect_on_mount = false;
+    }
+    shell.tabs.update(
+        &id,
+        TabPatch {
+            status: Some(TabStatus::Connected),
+            conn_id: Some(tab.conn_id.clone()),
+            ..Default::default()
+        },
+    );
+    leave_the_terminal(cx);
+    shell.tabs_changed(cx);
+}
+
+/// `tool-workloads`: "Workloads" of the terminal's pane menu, to its right.
+pub fn workloads_tool_beside(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    open_workloads_tool(shell, true, cx);
+}
+
+/// `tool-workloads-alone`: the tool in a tab of its own.
+pub fn workloads_tool_alone(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    open_workloads_tool(shell, false, cx);
+}
+
+/// What the pane's read of web-01 would have found: the sandbox cannot reach the host, so
+/// the capture's reading takes the place of the failure.
+pub fn show_tool_reading(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if let (Some(hub), Some(host)) = (shell.environments_hub(cx), web_host(shell)) {
+        hub.update(cx, |hub, cx| {
+            hub.show_reading(host, web_containers(), now_ms(), cx)
+        });
+    }
 }
 
 fn change(path: &str, area: GitChangeArea, lines: (u32, u32)) -> GitFileChange {

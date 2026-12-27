@@ -22,6 +22,8 @@
 //! - `auth-prompt`: the bastion asking for its one-time code.
 //! - `environments`, `tunnels`, `source-control`: web-01 with Workloads, Port forwarding
 //!   or Source control in the sidebar's panel (`ui/panel_scenes.rs`).
+//! - `tool-workloads`, `tool-workloads-alone`: web-01's workloads as the tool of a pane,
+//!   under a heading and alone under its tab (`ui/panel_scenes.rs`).
 //!
 //! Others:
 //!
@@ -287,6 +289,24 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Prompt,
                 Step::Wait(700),
                 Step::Do(crate::ui::panel_scenes::open_source_control),
+            ]
+        }
+        // A tool of a pane under its heading, and alone under its tab with its title row.
+        "tool-workloads" | "tool-workloads-alone" => {
+            reference_window(shell);
+            crate::ui::panel_scenes::set_up(shell, cx);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Prompt,
+                Step::Wait(700),
+                Step::Do(if scene == "tool-workloads" {
+                    crate::ui::panel_scenes::workloads_tool_beside
+                } else {
+                    crate::ui::panel_scenes::workloads_tool_alone
+                }),
+                // The pane's own read of the host fails in a scene before the reading is shown.
+                Step::Wait(900),
+                Step::Do(crate::ui::panel_scenes::show_tool_reading),
             ]
         }
         "emptytab" => {
