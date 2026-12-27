@@ -25,7 +25,11 @@ die() {
 
 [ -n "$VERSION" ] || die "could not read the version from $ROOT/Cargo.toml"
 [ -x "$BINARY" ] || die "no release binary at $BINARY (cargo build --release -p muxus-app)"
+# Absolute, both: dpkg-shlibdeps and rpmbuild work from folders of their own, and a relative
+# MUXUS_PACKAGE_DIR (the workflow's `dist`) would name nothing there.
+BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 # Node-style CPU name for file names (matches the release feeds), Debian and RPM architecture.
 case "$(uname -m)" in
