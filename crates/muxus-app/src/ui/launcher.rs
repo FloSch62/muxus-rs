@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start_tunnel};
+use muxus_app::features::forwarding::start::{self as tunnels, DialAnswer, DialPrompt};
 use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::{
     open_default_local_terminal, open_local_shell_profile,
@@ -140,7 +140,8 @@ impl AppShell {
         }
     }
 
-    /// `startTunnel`: its sign-in questions go through this window's prompt dialogs.
+    /// `toggleTunnel` of the quick launcher: `startTunnel` with its sign-in questions going
+    /// through this window's prompt dialogs. A sign-in the person cancelled says nothing.
     pub fn start_tunnel(&mut self, tunnel: TunnelRecord, cx: &mut Context<Self>) {
         let Some(backend) = self.data.backend() else {
             return;
@@ -151,7 +152,7 @@ impl AppShell {
         cx.spawn(async move |weak, cx| {
             let name = tunnel.name.clone().unwrap_or_else(|| tunnel.target.clone());
             let key = format!("tunnel:{}", tunnel.id);
-            let result = start_tunnel(
+            let result = tunnels::start(
                 &backend,
                 &tunnel,
                 keepalive,
@@ -180,7 +181,9 @@ impl AppShell {
                     Ok(_) => {
                         this.show_toast(Status::Success, format!("Started tunnel “{name}”."), cx)
                     }
-                    Err(message) => this.show_toast(Status::Error, message, cx),
+                    // `DialError.cancelled`: the person gave up on the sign-in.
+                    Err(error) if error.cancelled => {}
+                    Err(error) => this.show_toast(Status::Error, error.message, cx),
                 }
             });
         })
