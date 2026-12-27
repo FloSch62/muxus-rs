@@ -88,6 +88,9 @@ impl AppShell {
             .filter_map(listed_host_for_managed)
             .map(|host| (host.key.clone(), host))
             .collect();
+        // A host missing from the sidebar's hosts is gone once those were read, and not while
+        // a window that has just opened still waits for them (`configReady`, `savedReady`).
+        let read = self.panels.catalog_loaded;
         let kept = kept_hosts(cx, window);
         let listings = list_kept_hosts(KeptHostsInput {
             order: &kept.order,
@@ -95,9 +98,8 @@ impl AppShell {
             links: &kept.links,
             hosts: &hosts,
             local: &ListedHost::local(),
-            // The panel is built from hosts that were read: one missing from them is gone.
-            config_ready: true,
-            saved_ready: true,
+            config_ready: read,
+            saved_ready: read,
         });
         (listings, folded)
     }

@@ -7359,11 +7359,62 @@ mod rex {
         assert_eq!(order(cx), ordered(["alpha", "alto", "beta"]));
     }
 
+    /// A host of the SSH config that keeps sessions is listed from what was remembered of it
+    /// until the hosts were read, as a window is that has just opened; only then is one that
+    /// is missing from them gone, and its sessions with it (`configReady` of `listRexHosts`).
+    #[gpui::test]
+    fn a_remembered_host_is_listed_until_the_hosts_were_read_without_it(cx: &mut TestAppContext) {
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::rex::hosts::{Found, KeptFound};
+        const GONE: &str = "ssh:gone";
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        wait_until(cx, Duration::from_secs(20), "the list of hosts", |cx| {
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, _| shell.panels.catalog_loaded)
+                .unwrap()
+        });
+        hub_holding(&window, cx, |hosts| {
+            let host = EnvironmentHost {
+                key: GONE.into(),
+                label: "gone".into(),
+                profile: Some(muxus_core::protocol::SshProfile::new("gone")),
+                ..EnvironmentHost::default()
+            };
+            let found = KeptFound {
+                rex: Found::Read(rex_with(&["work"])),
+                ..KeptFound::default()
+            };
+            hosts.remember(&host, &found, 1_796_724_000_000);
+        });
+        // The hosts were read, and this one is not among them.
+        assert!(listed_hosts(&window, cx).is_empty());
+
+        // Before they were read nothing says that it is gone.
+        window
+            .update(cx, |shell, _, _| shell.panels.catalog_loaded = false)
+            .unwrap();
+        assert_eq!(listed_hosts(&window, cx), [GONE]);
+    }
+
     /// What one window's hub writes, the hub of every other window reads again.
     #[gpui::test]
     fn a_second_window_follows_what_the_first_one_wrote_of_the_rex_hosts(cx: &mut TestAppContext) {
         use crate::ui::sidebar_menus::KeptAsk;
         let fx = Fixture::start(|_| {});
+        // Watching a host logs in to it and reads it, and a host that keeps nothing is
+        // forgotten again: whenever the host is read here, its Rex is found with the session.
+        let _stood_in = stand_in::start();
+        stand_in::with(|servers| {
+            servers.keeps = Some(KeptReading {
+                rex: muxus_core::rex::RexReadingResponse {
+                    environment: Some(rex_with(&["work"])),
+                    problem: None,
+                },
+                ..KeptReading::default()
+            });
+        });
         let first = main_window(&fx, cx);
         let backend = fx.backend.clone();
         let second = cx.add_window(move |window, cx| {

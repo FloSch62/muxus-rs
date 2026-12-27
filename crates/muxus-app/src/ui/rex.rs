@@ -716,6 +716,9 @@ impl AppShell {
         if let Some(slot) = slot_mut(cx, id) {
             slot.watched = None;
         }
+        // The lists say which remembered hosts are gone only from here on, also where the
+        // hosts read are the ones the window started with.
+        cx.notify();
     }
 
     fn on_rex_event(&mut self, event: &RexHubEvent, cx: &mut Context<Self>) {
