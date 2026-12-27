@@ -335,6 +335,7 @@ impl Render for Tooltip {
                         .map(|line| div().opacity(0.7).child(line.clone())),
                 )
         };
+        let bubble = bubble.child(crate::widgets::occlusion::occluder());
         let Some(anchor) = self.anchor else {
             return div().mt(px(GAP)).child(bubble);
         };
