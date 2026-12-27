@@ -14,6 +14,35 @@ pub const PICTURE_SQUARES_DARK: (&str, &str) = ("#2b2f36", "#23262c");
 /// How wide one square is.
 pub const PICTURE_SQUARE: f32 = 8.;
 
+/// Chromium's controls of a media element, as Electron draws them for a sound file: of each
+/// pair the first is for the light app theme and the second for the dark one (the engine's
+/// `light-dark()`).
+pub mod media_controls {
+    /// The panel, and what is drawn on it: icons, the time, the sliders.
+    pub const PANEL: [(&str, f32); 2] = [("#f1f3f4", 1.), ("#3b3b3b", 0.9)];
+    pub const INK: [&str; 2] = ["#000000", "#ffffff"];
+    /// The time, the played part of the timeline and a slider's thumb; what is loaded of
+    /// the sound and the volume set; the rest of a slider; a button that does nothing now.
+    pub const STRONG: f32 = 0.87;
+    pub const LOADED: f32 = 0.54;
+    pub const TRACK: f32 = 0.2;
+    pub const DISABLED: f32 = 0.3;
+    /// Behind a button under the pointer or with the keyboard, and behind the open volume.
+    pub const POINTED: (&str, f32) = ("#202124", 0.06);
+    /// The glow around a slider's thumb.
+    pub const THUMB_GLOW: [&str; 2] = ["#ffffff", "#000000"];
+    /// The ring of what has the keyboard, and the line outside it.
+    pub const RING: [&str; 2] = ["#e59700", "#eeeeee"];
+    pub const RING_EDGE: [&str; 2] = ["#ffffff", "#101010"];
+    /// The menu behind the three dots and the list of speeds, the row that has the focus,
+    /// and the mark of the speed set.
+    pub const MENU: [&str; 2] = ["#ffffff", "#3b3b3b"];
+    pub const MENU_FOCUSED: [&str; 2] = ["#e0e0e0", "#545454"];
+    pub const MENU_SHADOW: (&str, f32) = ("#000000", 0.4);
+    pub const CHECK: &str = "#4285f4";
+    pub const SCROLL_THUMB: [&str; 2] = ["#d1d1d1", "#5e5e5e"];
+}
+
 /// Chromium's PDF reader, which the client leaves a PDF to (`PdfViewer` of
 /// `FilePreview.tsx`): its own colors, the same in a light window and in a dark one.
 pub mod pdf_reader {

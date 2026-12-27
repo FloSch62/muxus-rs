@@ -5,6 +5,7 @@
 //! state (playing, paused, ended, its time, volume and rate) on a thread of its own. None of
 //! it knows the page that shows the player, so that video can use the same sound.
 
+pub mod controls;
 pub mod decode;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod device;
