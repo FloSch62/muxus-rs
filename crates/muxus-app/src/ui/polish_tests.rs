@@ -1528,7 +1528,7 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
     use crate::ui::top_bar::nested_menu_fade_out;
 
     let fx = Fixture::start(|_| {});
-    let (window, ids) = window_with(&fx, &["a"], cx);
+    let (window, ids) = window_with(&fx, &["a", "b"], cx);
     let position = point(px(300.), px(200.));
     let show = |menu: Option<ShellMenu>, cx: &mut TestAppContext| {
         window
@@ -1600,6 +1600,54 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
     show(Some(of_the_tab), cx);
     show(None, cx);
     assert_eq!(leaving(cx), (false, None));
+
+    // The backdrop of a menu is there for as long as the menu fades (measured in the
+    // client: every point of the window answers with it for those 120 ms, and a press on a
+    // button under it does nothing). A press on the tab behind does not bring it to the
+    // front while the terminal's menu is on its way out, and does once it is gone. Here
+    // only the menu's own rectangle was covered.
+    let in_front = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap()
+    };
+    let behind = tab_bounds(&window, &ids[0], cx).center();
+    assert_eq!(in_front(cx), Some(ids[1].clone()));
+    let mut pressed_while_it_fades = false;
+    // (A machine at work can take longer over a frame than the fade takes: then once more.)
+    for _ in 0..8 {
+        show(Some(of_the_selection.clone()), cx);
+        show(None, cx);
+        VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(behind, Modifiers::default());
+        let still_fading = window
+            .update(cx, |shell, _, _| shell.menu_leaving.is_some())
+            .unwrap();
+        if still_fading {
+            pressed_while_it_fades = true;
+            break;
+        }
+        // The press landed after the fade: the tab came to the front. Put it back.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(&ids[1]);
+                cx.notify();
+            })
+            .unwrap();
+        frame(&window, cx);
+    }
+    assert!(pressed_while_it_fades);
+    assert_eq!(
+        in_front(cx),
+        Some(ids[1].clone()),
+        "the press went no further"
+    );
+    std::thread::sleep(longer_than_the_fade);
+    frame(&window, cx);
+    assert_eq!(leaving(cx), (false, None));
+    VisualTestContext::from_window(window.into(), cx).simulate_click(behind, Modifiers::default());
+    frame(&window, cx);
+    assert_eq!(in_front(cx), Some(ids[0].clone()));
 }
 
 /// `muxus-panel-fill` of `Sidebar.tsx`: a panel that fills the window grows out of the
