@@ -538,3 +538,33 @@ fn a_workspace_opened_over_a_remote_desktop_of_its_ids_starts_its_view_over(
         "the view of the tab before is not the restored tab's"
     );
 }
+
+/// `'& .MuiBadge-badge'` of `TopBar.tsx`: the count on the multi-execution button is smaller
+/// on the low bar of focus mode, and as it was once the window is left.
+#[gpui::test]
+fn the_count_of_mirrored_terminals_is_smaller_on_the_bar_of_focus_mode(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["box"], cx);
+    let compact = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                let control = shell.features.multi_exec_control.as_ref();
+                control.expect("the control").read(cx).is_compact()
+            })
+            .unwrap()
+    };
+    assert!(!compact(cx));
+    let focus_mode = |on: bool, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.focus_mode = on;
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    focus_mode(true, cx);
+    assert!(compact(cx));
+    focus_mode(false, cx);
+    assert!(!compact(cx));
+}

@@ -363,6 +363,9 @@ impl AppShell {
                 }
             }));
         }
+        // The low bar of focus mode has a smaller count (`'& .MuiBadge-badge'`).
+        let compact = self.focus_mode;
+        control.update(cx, |control, cx| control.set_compact(compact, cx));
         control
     }
 

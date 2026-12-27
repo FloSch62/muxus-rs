@@ -11,12 +11,12 @@ use muxus_core::api::WorkspaceMultiExecGroup;
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
-    Anchor, AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    Anchor, AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::display::{badge, divider};
+use muxus_ui::widgets::display::{BadgeShape, badge_shaped, divider};
 use muxus_ui::widgets::list::{ListItemButton, list_item_text};
 use muxus_ui::widgets::menu::{self, popover_paper};
 use muxus_ui::widgets::tooltip::AnchorBounds;
@@ -59,7 +59,27 @@ pub struct MultiExecControl {
     group_name: Entity<InputState>,
     /// `terminal.multi-exec` as the user bound it.
     toggle_chord: Option<String>,
+    /// The bar it is on is the low one of focus mode, which makes the count smaller.
+    compact: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// How the count on the button is drawn (`Badge` of `MultiExecControl.tsx`): on the warning
+/// colour while input is mirrored, and bare in the button's own ink before that
+/// (`color="default"` gives the pill no fill). The bar of focus mode makes it smaller
+/// (`'& .MuiBadge-badge'` of `TopBar.tsx`).
+fn count_badge(active: bool, compact: bool, theme: &Theme) -> (BadgeShape, Hsla, Hsla) {
+    let p = theme.palette;
+    let shape = if compact {
+        BadgeShape::compact()
+    } else {
+        BadgeShape::standard()
+    };
+    if active {
+        (shape, p.warning.main, p.warning.contrast_text)
+    } else {
+        (shape, alpha(p.action.active, 0.), p.action.active)
+    }
 }
 
 /// The control for the window's multi-exec model.
@@ -99,8 +119,22 @@ impl MultiExecControl {
             anchor: AnchorBounds::default(),
             group_name,
             toggle_chord: chord_label("terminal.multi-exec", &overrides),
+            compact: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Whether the control is on the low bar of focus mode, where its count is smaller.
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact != compact {
+            self.compact = compact;
+            cx.notify();
+        }
+    }
+
+    /// Whether the count is drawn as the low bar of focus mode has it.
+    pub fn is_compact(&self) -> bool {
+        self.compact
     }
 
     /// The window's tabs changed (the model reconciles its own selection).
@@ -508,12 +542,8 @@ impl Render for MultiExecControl {
                 .background(alpha(p.warning.main, 0.12), alpha(p.warning.main, 0.2));
         }
         if count > 0 {
-            let (fill, ink) = if active {
-                (p.warning.main, p.warning.contrast_text)
-            } else {
-                (p.action.selected, p.text.primary)
-            };
-            button = button.badge(badge(count, fill, ink, 5., SMALL));
+            let (shape, fill, ink) = count_badge(active, self.compact, &theme);
+            button = button.badge(badge_shaped(count, shape, fill, ink, 5., SMALL));
         }
         let mut root = div()
             .relative()
@@ -559,6 +589,26 @@ mod tests {
     use crate::state::tabs::IdGen;
     use crate::state::workspace_layout::PaneDirection;
     use muxus_core::protocol::{SessionProfile, SshProfile};
+
+    /// Measured in the client: one terminal chosen shows a bare "1" in the button's ink
+    /// (`rgba(0, 0, 0, 0.54)` on no fill, 20 high), two mirrored a white "2" on the warning
+    /// colour, and focus mode's bar a pill of 16 with digits of 10, 3 lower.
+    #[test]
+    fn the_count_is_bare_until_input_is_mirrored_and_smaller_in_focus_mode() {
+        let theme = Theme::new(muxus_ui::theme::Mode::Light);
+        let p = theme.palette;
+        let (shape, fill, ink) = count_badge(false, false, &theme);
+        assert_eq!(shape, BadgeShape::standard());
+        assert_eq!(fill.a, 0.);
+        assert_eq!(ink, p.action.active);
+        let (shape, fill, ink) = count_badge(true, false, &theme);
+        assert_eq!(shape, BadgeShape::standard());
+        assert_eq!((fill, ink), (p.warning.main, p.warning.contrast_text));
+        let (shape, fill, _) = count_badge(true, true, &theme);
+        assert_eq!(shape, BadgeShape::compact());
+        assert_eq!((shape.height, shape.font, shape.top), (16., 10., 3.));
+        assert_eq!(fill, p.warning.main);
+    }
 
     #[test]
     fn tells_two_terminals_on_one_host_apart_by_their_folder() {
