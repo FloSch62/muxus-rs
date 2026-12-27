@@ -672,17 +672,21 @@ fn the_drawings_of_the_layout_menu_are_walked_and_chosen_with_the_keyboard(
 }
 
 /// The copy a dragged tab leaves in its row is dimmed as one picture in the client
-/// (`opacity: 0.4`): its outline shows at four tenths over what is behind the row. Here
-/// everything drawn is dimmed by itself, and the outline lay over the tab's border, which
-/// lay over its surface: it came out darker than the client's (115, 144, 231 where the
-/// client shows 167, 185, 244). The copy's surface and its outline are pieces now that do
-/// not lie over one another.
+/// (`opacity: 0.4`). Nothing here is dimmed as one: with every piece dimmed by itself the
+/// name on the surface came out darker than the client's (143, 149, 162 where the client
+/// shows 155, 155, 159), and the shadow had to be left out. The copy is drawn outright now,
+/// in the colors the dimmed tab ends up with over what is behind it: its name, its surface,
+/// the outline of a tab on screen and the shadow of the tab in front.
 #[gpui::test]
-fn the_copy_of_a_dragged_tab_is_drawn_in_pieces_that_do_not_lie_over_one_another(
+fn the_copy_of_a_dragged_tab_is_drawn_in_the_colors_the_dimmed_tab_ends_up_with(
     cx: &mut TestAppContext,
 ) {
+    use crate::ui::strip::COPY_OPACITY;
     use muxus_app::state::tab_menu::TabMenuAction;
     use muxus_app::state::workspace_layout::PaneDirection;
+    use muxus_ui::color::seen_through;
+    use muxus_ui::gpui_kit::Hsla;
+    use muxus_ui::theme::ActiveTheme;
 
     let fx = Fixture::start(|_| {});
     let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
@@ -704,46 +708,58 @@ fn the_copy_of_a_dragged_tab_is_drawn_in_pieces_that_do_not_lie_over_one_another
         })
         .unwrap();
     assert_eq!((tiled.len(), behind.len()), (2, 1));
-    let piece = |name: &str, id: &str, cx: &mut TestAppContext| {
-        let selector: &'static str = Box::leak(format!("tab-copy-{name}-{id}").into_boxed_str());
-        VisualTestContext::from_window(window.into(), cx).debug_bounds(selector)
-    };
     let drag = |id: Option<&str>, cx: &mut TestAppContext| {
         window
             .update(cx, |shell, _, cx| {
+                shell.strip.copy_drawn.set(None);
                 shell.tab_motion.dragging = id.map(str::to_owned);
                 cx.notify();
             })
             .unwrap();
         frames(&window, cx);
+        window
+            .update(cx, |shell, _, _| shell.strip.copy_drawn.get())
+            .unwrap()
     };
-    // A tab at rest is one box.
-    for id in tiled.iter().chain(&behind) {
-        assert!(piece("surface", id, cx).is_none());
-        assert!(piece("outline", id, cx).is_none());
+    let p = window.update(cx, |_, _, cx| cx.theme().palette).unwrap();
+    let rgb = |color: Hsla| {
+        let color = color.to_rgb();
+        [color.r, color.g, color.b].map(|channel| (channel * 255.).round() as i32)
+    };
+    let near = |color: Hsla, client: [i32; 3]| {
+        let drawn = rgb(color);
+        let off = drawn.iter().zip(client).map(|(a, b)| (a - b).abs()).max();
+        assert!(
+            off <= Some(1),
+            "{drawn:?} where the client shows {client:?}"
+        );
+    };
+    // No tab in the air, no copy.
+    assert_eq!(drag(None, cx), None);
+    // The name of a tab is in one of three inks (in front, behind, ended), and the copy's
+    // in what they come to: the one of a tab in front is the client's.
+    let inks = [p.text.primary, p.text.secondary, p.text.disabled]
+        .map(|ink| seen_through(ink, COPY_OPACITY, p.sidebar));
+    let lit = seen_through(p.primary.main, COPY_OPACITY, p.sidebar);
+    if !p.mode.is_dark() {
+        near(inks[0], [155, 155, 159]);
+        near(lit, [167, 185, 244]);
     }
-    // A tab of the split in the air: the outline is the tab's box, and the surface what is
-    // inside its line, whether the side has a border of its own (the split's ends) or
-    // none (where the two tabs join).
+
+    // A tab of the split in the air: its name and its outline are the dimmed tab's, and
+    // nothing of the copy lets what is under it through.
     for id in &tiled {
-        drag(Some(id), cx);
-        let tab = tab_bounds(&window, id, cx);
-        let outline = piece("outline", id, cx).expect("the outline");
-        let surface = piece("surface", id, cx).expect("the surface");
-        assert_eq!(outline, tab);
-        assert_eq!(surface.left(), outline.left() + px(1.));
-        assert_eq!(surface.right(), outline.right() - px(1.));
-        assert_eq!(surface.top(), outline.top() + px(1.));
-        assert_eq!(surface.bottom(), outline.bottom() - px(1.));
+        let copy = drag(Some(id), cx).expect("the copy of the tab");
+        assert_eq!(copy.behind, p.sidebar);
+        assert!(inks.contains(&copy.ink), "the name in {:?}", copy.ink);
+        assert_eq!(copy.outline, Some(lit));
+        assert_eq!(copy.surface.map(|surface| surface.a), Some(1.));
     }
-    // The tab behind them has no outline: its surface is its box.
-    drag(Some(&behind[0]), cx);
-    assert!(piece("outline", &behind[0], cx).is_none());
-    if let Some(surface) = piece("surface", &behind[0], cx) {
-        assert_eq!(surface, tab_bounds(&window, &behind[0], cx));
-    }
-    drag(None, cx);
-    assert!(piece("surface", &tiled[0], cx).is_none());
+    // The tab behind them wears no outline.
+    let copy = drag(Some(&behind[0]), cx).expect("the copy of the tab behind");
+    assert_eq!(copy.outline, None);
+    assert!(inks.contains(&copy.ink), "the name in {:?}", copy.ink);
+    assert_eq!(drag(None, cx), None);
 }
 
 /// A management workbench asks for no keyboard when its tab comes to the front: `active` of
