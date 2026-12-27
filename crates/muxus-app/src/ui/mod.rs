@@ -31,6 +31,8 @@ mod panels;
 mod paste_dialog;
 mod paste_progress;
 mod perf;
+#[cfg(test)]
+mod polish_tests;
 mod prefs;
 mod program_status;
 mod program_titles;

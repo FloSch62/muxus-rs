@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use muxus_app::features::notices::tab_strip::{
-    TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
+    TAB_SCROLL_TOLERANCE, TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by,
+    scroll_step, wheel_delta,
 };
 use muxus_app::features::wsl::{local_shell_picture, picture_icon};
 use muxus_app::model::SessionProfile;
@@ -673,7 +674,7 @@ impl AppShell {
                 },
             ));
         }
-        // The tabs scroll sideways when they do not fit; the wheel scrolls them too.
+        // The tabs scroll sideways when they do not fit.
         let mut row = div()
             .id(ElementId::Name(format!("tab-row-{}", ctx.key).into()))
             .flex()
@@ -682,24 +683,34 @@ impl AppShell {
             .h_full()
             .items_start()
             .overflow_x_scroll()
-            .track_scroll(&scroll)
-            .on_scroll({
-                let scroll = scroll.clone();
-                cx.listener(
-                    move |_, event: &muxus_ui::gpui_kit::ScrollEvent, window, cx| {
-                        let delta = event.delta.pixel_delta(window.line_height());
-                        let step = wheel_delta(
-                            muxus_ui::zoom::unzoom(delta.x),
-                            muxus_ui::zoom::unzoom(delta.y),
-                        );
-                        if step != 0. {
-                            scroll_row_by(&scroll, -step);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    },
-                )
-            });
+            .track_scroll(&scroll);
+        // `handleWheel`: the wheel scrolls them wherever on the row it turns, over the name of
+        // a group and over the row's buttons as over a tab, and by what it says, once. So one
+        // listener lies over all of the row and takes the wheel ahead of the tabs' own
+        // scrolling, which would move them a second time. It takes nothing else: what lies
+        // under it is pointed at and pressed as before.
+        let wheel = div().absolute().inset_0().on_scroll({
+            let scroll = scroll.clone();
+            cx.listener(
+                move |_, event: &muxus_ui::gpui_kit::ScrollEvent, window, cx| {
+                    cx.stop_propagation();
+                    // A row that fits stays where it is.
+                    let reach = muxus_ui::zoom::unzoom(scroll.max_offset().x);
+                    if reach <= TAB_SCROLL_TOLERANCE {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let step = wheel_delta(
+                        muxus_ui::zoom::unzoom(delta.x),
+                        muxus_ui::zoom::unzoom(delta.y),
+                    );
+                    if step != 0. {
+                        scroll_row_by(&scroll, -step);
+                        cx.notify();
+                    }
+                },
+            )
+        });
         {
             // A press anywhere in the row brings the focus to it, and so to its tab view; the
             // keyboard stays where it was.
@@ -834,7 +845,11 @@ impl AppShell {
         self.strip.rows.insert(ctx.key.clone(), row_layout);
         // A tab of a split can be let go over the buttons to leave it.
         let actions = actions.children(self.separate_hint(&ctx, actions_width, &theme));
-        strip.child(tabs_area).child(actions).into_any_element()
+        strip
+            .child(tabs_area)
+            .child(actions)
+            .child(wheel)
+            .into_any_element()
     }
 
     /// The focus comes to a row of tabs, and so to its tab view (`focusStrip`).
