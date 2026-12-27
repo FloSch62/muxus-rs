@@ -2835,6 +2835,14 @@ fn scrollback() -> usize {
         .map_or(50, |lines| lines.parse().expect("a number of lines"))
 }
 
+/// The bytes a write is cut into before it is written, piece by piece, where
+/// `MUXUS_TERM_PIECES` says so (the oracle reads the same variable): xterm.js reads a write
+/// on its own, and so what it does with a character or a sequence that lies across two.
+fn pieces() -> Option<usize> {
+    let size = std::env::var("MUXUS_TERM_PIECES").ok()?;
+    Some(size.parse().expect("a number of bytes")).filter(|size| *size > 0)
+}
+
 /// The grid alone, in a form xterm.js can be dumped in too.
 fn grid(term: &Emulator, out: &mut String) {
     let cursor = term.cursor();
@@ -2877,10 +2885,13 @@ fn apply(term: &mut Emulator, step: &Step) {
 /// The grid after every step, what the terminal answered in it (as hex), and its pictures.
 fn run_grid(case: &Case, out: &mut String, replies: &mut String, images: &mut String) {
     let mut term = emulator(case.cols, case.rows, scrollback());
+    let pieces = pieces();
     for (index, step) in case.steps.iter().enumerate() {
-        match step {
-            Step::Write(bytes) => term.write(bytes),
-            step => apply(&mut term, step),
+        match (step, pieces) {
+            (Step::Write(bytes), Some(size)) => {
+                bytes.chunks(size).for_each(|piece| term.write(piece));
+            }
+            (step, _) => apply(&mut term, step),
         }
         let answered: String = term
             .take_events()

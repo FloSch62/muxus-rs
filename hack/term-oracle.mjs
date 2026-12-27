@@ -74,7 +74,16 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
   for (const step of steps.split(';')) {
     if (step.startsWith('w:')) {
       const bytes = Uint8Array.from(step.slice(2).match(/../g).map((hex) => parseInt(hex, 16)));
-      await new Promise((done) => term.write(bytes, done));
+      // MUXUS_TERM_PIECES: the write in pieces of so many bytes, as the states writer cuts it
+      // with the same variable. xterm.js reads each piece it is given on its own, also those
+      // that wait in its queue, so only the last one is waited for.
+      const size = Number(process.env.MUXUS_TERM_PIECES ?? 0) || bytes.length || 1;
+      await new Promise((done) => {
+        for (let at = 0; at < bytes.length || at === 0; at += size) {
+          const last = at + size >= bytes.length;
+          term.write(bytes.subarray(at, at + size), last ? done : undefined);
+        }
+      });
     } else if (step.startsWith('s:')) {
       // The setting "Scrollback lines", as useTerminalDisplay.ts applies it to a running terminal.
       term.options.scrollback = Number(step.slice(2));
