@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::zoom::px;
 use gpui_kit::{
-    App, Div, ElementId, Hsla, IntoElement, ParentElement, Refineable, RenderOnce, StyleRefinement,
-    Styled, Window, div, relative,
+    App, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Refineable,
+    RenderOnce, StyleRefinement, Styled, Window, div, relative,
 };
 
 use crate::color::alpha;
@@ -79,6 +79,7 @@ pub fn usage_meter(theme: &Theme, fraction: f32, level: UsageLevel) -> Div {
         .bg(meter_track(theme))
         .child(
             div()
+                .debug_selector(|| "usage-meter-fill".into())
                 .h_full()
                 .w(relative(fraction))
                 .bg(meter_color(theme, level)),
