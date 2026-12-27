@@ -32,6 +32,26 @@ except ImportError:  # pragma: no cover - environment dependent
 
 # Where things are in the maximized main window (1420x848 below the shell's bar).
 TOP_BAR_Y = 57
+# Port forwarding since 0.18. The rail's items are 42px apart from Hosts at 76 in the window
+# (108 on the screen); Port forwarding is the fifth while source control is on, as it is in
+# a fresh profile. Its panel is the sidebar's card: with no tunnel saved the first
+# connection's "+" and the stop of that connection's first forward are where they are
+# named here. "Forward on <host>" opens in the middle of the window and is as tall for
+# each of its three kinds. All of it measured in a window of this size on Xvfb
+# (hack/xdesk.sh) and moved down by the shell's bar; the pass was not run against GNOME
+# Shell since, and the other scenarios still hold the places of the window before 0.18.
+RAIL_HOSTS = (25, 108)
+RAIL_FORWARDING = (25, 276)
+RAIL_FORWARDING_BADGE = (8, 256, 44, 40)
+FORWARDING_PANEL = (48, 90, 282, 400)
+CONNECTION_ADD = (301, 293)
+FIRST_FORWARD_STOP = (275, 321)
+FORWARD_KIND = {"local": (490, 357), "remote": (710, 357), "dynamic": (930, 357)}
+FORWARD_BIND = (570, 509)
+FORWARD_HOST = (817, 509)
+FORWARD_PORT = (980, 509)
+FORWARD_START = (1002, 631)
+FIRST_TAB_CLOSE = (494, 108)
 SIDEBAR_FIRST_HOST_Y = 206  # first row under the "Hosts" folder
 ROW = 27
 # The hosts of the scratch ~/.ssh/config, listed under "Hosts" in name order.
@@ -494,7 +514,7 @@ def sftp_file_operations(e):
 
 @scenario
 def tunnels_carry_traffic_and_show_state(e):
-    """Local, remote and SOCKS forwards carry traffic; the top bar badge counts them;
+    """Local, remote and SOCKS forwards carry traffic; the rail's badge counts them;
     a port in use and a server that forbids forwarding report errors; ssh-config forwards
     start with their session and stop with it."""
     import http.server
@@ -516,40 +536,39 @@ def tunnels_carry_traffic_and_show_state(e):
     try:
         e.relaunch(fresh=True)
         mark = e.log_mark()
-        bar_before = e.shot("tunnels-bar-empty", crop=(1000, 35, 60, 45))
         e.open_host("e2e-ssh")
-        e.click(1029, TOP_BAR_Y, wait=1.5)
+        e.click(*RAIL_FORWARDING, wait=1.5)
+        # With the panel open already: the item looks the same before and after, but for
+        # its badge.
+        e.move(700, 700)
+        bar_before = e.shot("tunnels-bar-empty", crop=RAIL_FORWARDING_BADGE)
 
         def forward(kind, bind, host=None, port=None):
-            e.click(1394, 275, wait=1.5)
-            e.click({"local": 527, "remote": 710, "dynamic": 893}[kind], 365, wait=0.5)
-            if kind == "dynamic":
-                e.click(504, 566)
-                e.type(str(bind))
-                e.click(623, 566, wait=2)
-            else:
-                e.click(472, 566)
-                e.type(str(bind))
+            e.click(*CONNECTION_ADD, wait=1.5)
+            e.click(*FORWARD_KIND[kind], wait=0.5)
+            e.click(*FORWARD_BIND)
+            e.type(str(bind))
+            if kind != "dynamic":
                 if host:
-                    e.click(668, 566)
+                    e.click(*FORWARD_HOST)
                     e.key("ctrl+a")
                     e.type(host)
-                e.click(862, 566)
+                e.click(*FORWARD_PORT)
                 e.type(str(port))
-                e.click(948, 566, wait=2)
+            e.click(*FORWARD_START, wait=2)
 
         forward("local", 18080, port=8080)
         check(e.http(18080) == "muxus-e2e-web-ok\n", "local forward carries nothing")
         e.move(700, 700)
-        bar = e.shot("tunnels-bar-one", crop=(1000, 35, 60, 45))
-        check(e.changed(bar_before, bar, (1000, 35, 60, 45)) > 0.02, "no badge on the top bar")
+        bar = e.shot("tunnels-bar-one", crop=RAIL_FORWARDING_BADGE)
+        check(e.changed(bar_before, bar, RAIL_FORWARDING_BADGE) > 0.02, "no badge on the rail")
         forward("remote", 19000, host="127.0.0.1", port=web.server_address[1])
         got = e.exec_in("muxusrs-e2e-ssh", "curl -s -m 5 127.0.0.1:19000")
         check(got == "local-web-ok\n", f"remote forward: {got!r}")
         forward("dynamic", 11080)
         check(e.http(8080, proxy=11080) == "muxus-e2e-web-ok\n", "SOCKS forward carries nothing")
         e.move(700, 700)
-        e.shot("tunnels-three", crop=(880, 35, 540, 400))
+        e.shot("tunnels-three", crop=FORWARDING_PANEL)
         e.wait_log(r"forward started .*kind=Local bind_port=18080", mark)
         e.wait_log(r"forward started .*kind=Remote bind_port=19000", mark)
         e.wait_log(r"forward started .*kind=Dynamic bind_port=11080", mark)
@@ -557,9 +576,10 @@ def tunnels_carry_traffic_and_show_state(e):
         forward("local", 11080, port=8080)
         e.shot("tunnels-port-in-use")
         e.wait_log(r"WARN forward could not start .*bind_port=11080 .*Address already in use", mark)
-        e.click(968, 627, wait=0.5)  # Cancel
+        # The dialog stays with its error, which makes it taller: Escape is its Cancel.
+        e.key("Escape", wait=0.5)
         # The forwarding panel's own stop.
-        e.click(1394, 303, wait=1.5)  # stop the first forward (-L 18080)
+        e.click(*FIRST_FORWARD_STOP, wait=1.5)  # stop the first forward (-L 18080)
         check(e.http(18080, timeout=2).startswith("error"), "a stopped forward still listens")
         e.wait_log(r"forward stopped .*bind_port=18080", mark)
     finally:
@@ -573,24 +593,27 @@ def tunnels_denied_and_from_ssh_config(e):
     e.open_host("e2e-cfgfwd", wait=4)
     check(e.http(18090) == "muxus-e2e-web-ok\n", "LocalForward from ssh config carries nothing")
     check(e.http(8080, proxy=11081) == "muxus-e2e-web-ok\n", "DynamicForward from ssh config")
-    e.click(1029, TOP_BAR_Y, wait=1.5)
+    e.click(*RAIL_FORWARDING, wait=1.5)
     e.move(700, 700)
-    e.shot("tunnels-config", crop=(880, 35, 540, 400))
+    e.shot("tunnels-config", crop=FORWARDING_PANEL)
     # Closing the tab ends the session's forwards.
-    e.click(478, 104, wait=1.5)
+    e.click(*FIRST_TAB_CLOSE, wait=1.5)
     e.key("Return", wait=2)
     check(e.http(18090, timeout=2).startswith("error"), "config forward outlived its session")
     e.wait_log(r"terminal session closed", mark)
     # A server that forbids forwarding: the remote bind fails with ssh2's words. (The
     # panel lists live connections as it polls them, every 5 s as the client does.)
+    # The hosts are listed in the panel the forwards have taken: back to it, and back again.
+    e.click(*RAIL_HOSTS, wait=1)
     e.open_host("e2e-nofwd", wait=6)
-    e.click(1394, 275, wait=1.5)
-    e.click(710, 365, wait=0.5)
-    e.click(472, 566)
+    e.click(*RAIL_FORWARDING, wait=1.5)
+    e.click(*CONNECTION_ADD, wait=1.5)
+    e.click(*FORWARD_KIND["remote"], wait=0.5)
+    e.click(*FORWARD_BIND)
     e.type("19001")
-    e.click(862, 566)
+    e.click(*FORWARD_PORT)
     e.type("8080")
-    e.click(948, 566, wait=2)
+    e.click(*FORWARD_START, wait=2)
     e.shot("tunnels-denied")
     e.wait_log(r"forward could not start .*remote bind failed: Unable to bind to 127\.0\.0\.1:19001", mark)
 
