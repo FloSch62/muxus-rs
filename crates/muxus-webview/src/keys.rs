@@ -122,6 +122,209 @@ pub fn page_key_action(key: &WebPageKey, reserved: &HashSet<String>, mac: bool) 
     }
 }
 
+/// The chords a page never sees whatever the app's commands are, as [`WebPageKey::signature`]
+/// names them: the window's own, closing the tab, and the browser's keys. An engine that can
+/// only be told beforehand which keys to hold back (a script in the page) is told these and
+/// the chords of the app's commands; [`page_key_action`] then says what each one does.
+pub fn browser_chords(mac: bool) -> Vec<&'static str> {
+    if mac {
+        vec![
+            "M:KeyW",
+            "C:Tab",
+            "CS:Tab",
+            "SM:BracketLeft",
+            "SM:BracketRight",
+            "M:BracketLeft",
+            "M:BracketRight",
+            ":F5",
+            "S:F5",
+            "M:KeyR",
+            "SM:KeyR",
+        ]
+    } else {
+        vec![
+            "C:KeyW",
+            "C:Tab",
+            "CS:Tab",
+            "A:ArrowLeft",
+            "A:ArrowRight",
+            "C:BracketLeft",
+            "C:BracketRight",
+            ":F5",
+            "S:F5",
+            "C:KeyR",
+            "CS:KeyR",
+        ]
+    }
+}
+
+/// The `code` a browser gives a key, from the number Linux gives it (an evdev key code; an
+/// X11 key code is eight more). Empty for a key that has none here.
+pub fn dom_code(evdev: u16) -> &'static str {
+    const ROWS: &[(u16, &[&str])] = &[
+        (
+            1,
+            &[
+                "Escape",
+                "Digit1",
+                "Digit2",
+                "Digit3",
+                "Digit4",
+                "Digit5",
+                "Digit6",
+                "Digit7",
+                "Digit8",
+                "Digit9",
+                "Digit0",
+                "Minus",
+                "Equal",
+                "Backspace",
+                "Tab",
+                "KeyQ",
+                "KeyW",
+                "KeyE",
+                "KeyR",
+                "KeyT",
+                "KeyY",
+                "KeyU",
+                "KeyI",
+                "KeyO",
+                "KeyP",
+                "BracketLeft",
+                "BracketRight",
+                "Enter",
+                "ControlLeft",
+                "KeyA",
+                "KeyS",
+                "KeyD",
+                "KeyF",
+                "KeyG",
+                "KeyH",
+                "KeyJ",
+                "KeyK",
+                "KeyL",
+                "Semicolon",
+                "Quote",
+                "Backquote",
+                "ShiftLeft",
+                "Backslash",
+                "KeyZ",
+                "KeyX",
+                "KeyC",
+                "KeyV",
+                "KeyB",
+                "KeyN",
+                "KeyM",
+                "Comma",
+                "Period",
+                "Slash",
+                "ShiftRight",
+                "NumpadMultiply",
+                "AltLeft",
+                "Space",
+                "CapsLock",
+                "F1",
+                "F2",
+                "F3",
+                "F4",
+                "F5",
+                "F6",
+                "F7",
+                "F8",
+                "F9",
+                "F10",
+                "NumLock",
+                "ScrollLock",
+                "Numpad7",
+                "Numpad8",
+                "Numpad9",
+                "NumpadSubtract",
+                "Numpad4",
+                "Numpad5",
+                "Numpad6",
+                "NumpadAdd",
+                "Numpad1",
+                "Numpad2",
+                "Numpad3",
+                "Numpad0",
+                "NumpadDecimal",
+            ],
+        ),
+        (86, &["IntlBackslash", "F11", "F12"]),
+        (
+            96,
+            &[
+                "NumpadEnter",
+                "ControlRight",
+                "NumpadDivide",
+                "PrintScreen",
+                "AltRight",
+            ],
+        ),
+        (
+            102,
+            &[
+                "Home",
+                "ArrowUp",
+                "PageUp",
+                "ArrowLeft",
+                "ArrowRight",
+                "End",
+                "ArrowDown",
+                "PageDown",
+                "Insert",
+                "Delete",
+            ],
+        ),
+        (125, &["MetaLeft", "MetaRight", "ContextMenu"]),
+    ];
+    ROWS.iter()
+        .find_map(|(first, names)| {
+            evdev
+                .checked_sub(*first)
+                .and_then(|index| names.get(usize::from(index)))
+        })
+        .copied()
+        .unwrap_or("")
+}
+
+/// The `key` a browser gives a key: the character it types, or its name. `name` is what X
+/// calls the key (`Left`, `Page_Down`, `ISO_Left_Tab`).
+pub fn dom_key(typed: Option<char>, name: &str) -> String {
+    let named = match name {
+        "Left" | "KP_Left" => "ArrowLeft",
+        "Right" | "KP_Right" => "ArrowRight",
+        "Up" | "KP_Up" => "ArrowUp",
+        "Down" | "KP_Down" => "ArrowDown",
+        "Page_Up" | "KP_Page_Up" => "PageUp",
+        "Page_Down" | "KP_Page_Down" => "PageDown",
+        "Return" | "KP_Enter" | "ISO_Enter" => "Enter",
+        "Tab" | "ISO_Left_Tab" | "KP_Tab" => "Tab",
+        "BackSpace" => "Backspace",
+        "Escape" => "Escape",
+        "Delete" | "KP_Delete" => "Delete",
+        "Insert" | "KP_Insert" => "Insert",
+        "Home" | "KP_Home" => "Home",
+        "End" | "KP_End" => "End",
+        "Control_L" | "Control_R" => "Control",
+        "Shift_L" | "Shift_R" => "Shift",
+        "Alt_L" | "Alt_R" => "Alt",
+        "Super_L" | "Super_R" | "Meta_L" | "Meta_R" => "Meta",
+        "ISO_Level3_Shift" => "AltGraph",
+        "Caps_Lock" => "CapsLock",
+        "Menu" => "ContextMenu",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return named.to_owned();
+    }
+    match typed {
+        Some(typed) if !typed.is_control() => typed.to_string(),
+        // The function keys are called what the page calls them: F1 … F24.
+        _ => name.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +415,70 @@ mod tests {
             None
         );
         assert_eq!(browser_key(&key("a", "KeyA", ""), false), None);
+    }
+
+    #[test]
+    fn names_the_keys_of_linux_as_a_browser_names_them() {
+        // KEY_W is 17, KEY_LEFT 105, KEY_F5 63, KEY_PAGEDOWN 109, KEY_LEFTBRACE 26.
+        assert_eq!(dom_code(17), "KeyW");
+        assert_eq!(dom_code(105), "ArrowLeft");
+        assert_eq!(dom_code(63), "F5");
+        assert_eq!(dom_code(109), "PageDown");
+        assert_eq!(dom_code(26), "BracketLeft");
+        assert_eq!(dom_code(15), "Tab");
+        assert_eq!(dom_code(88), "F12");
+        assert_eq!(dom_code(111), "Delete");
+        assert_eq!(dom_code(0), "");
+        assert_eq!(dom_code(300), "");
+        assert_eq!(dom_key(Some('w'), "w"), "w");
+        assert_eq!(dom_key(Some('T'), "T"), "T");
+        assert_eq!(dom_key(Some('['), "bracketleft"), "[");
+        assert_eq!(dom_key(None, "Left"), "ArrowLeft");
+        assert_eq!(dom_key(None, "Page_Down"), "PageDown");
+        assert_eq!(dom_key(Some('\t'), "ISO_Left_Tab"), "Tab");
+        assert_eq!(dom_key(Some('\r'), "Return"), "Enter");
+        assert_eq!(dom_key(None, "F5"), "F5");
+        // Ctrl+Shift+T as Linux reports it is the chord the app's keymap knows.
+        let pressed = WebPageKey {
+            key: dom_key(Some('T'), "T"),
+            code: dom_code(20).into(),
+            ctrl_key: true,
+            shift_key: true,
+            ..Default::default()
+        };
+        assert_eq!(pressed.signature(), "CS:KeyT");
+        let pressed = WebPageKey {
+            key: dom_key(None, "Page_Down"),
+            code: dom_code(109).into(),
+            ctrl_key: true,
+            ..Default::default()
+        };
+        assert_eq!(pressed.signature(), "C:PageDown");
+    }
+
+    #[test]
+    fn the_chords_held_back_for_the_browser_are_the_ones_it_acts_on() {
+        let none = HashSet::new();
+        for mac in [false, true] {
+            for chord in browser_chords(mac) {
+                let (modifiers, code) = chord.split_once(':').unwrap();
+                let name = match code {
+                    "BracketLeft" => "[".to_owned(),
+                    "BracketRight" => "]".to_owned(),
+                    code => code
+                        .strip_prefix("Key")
+                        .map(str::to_lowercase)
+                        .unwrap_or_else(|| code.to_owned()),
+                };
+                let pressed = key(&name, code, modifiers);
+                assert_eq!(pressed.signature(), chord);
+                assert_ne!(
+                    page_key_action(&pressed, &none, mac),
+                    PageKeyAction::Page,
+                    "{chord} (mac: {mac})"
+                );
+            }
+        }
     }
 
     #[test]

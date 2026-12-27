@@ -7,8 +7,10 @@
 
 pub mod failure;
 pub mod offer;
+pub mod page;
 pub mod prepare;
 pub mod routes;
+pub mod view;
 pub mod views;
 
 use std::cell::Cell;
@@ -114,13 +116,7 @@ where
             answer
         }
     };
-    let dialed = dial_connection(
-        backend,
-        gateway_dial(gateway),
-        |message| on_status(message),
-        asked,
-    )
-    .await;
+    let dialed = dial_connection(backend, gateway_dial(gateway), on_status, asked).await;
     let (dialed, conn_id) = match dialed {
         Ok(dialed) => dialed,
         Err(message) if stopped.get() => return Err(RouteError::Stopped(message)),
@@ -201,40 +197,6 @@ pub fn web_page(host: &SavedHostProfile) -> Option<(&str, Option<&SshGateway>)> 
         }
         _ => None,
     }
-}
-
-/// What the page window is asked to show (`bridge.openWebWindow({ key, url, title, … })`).
-pub fn window_request(
-    host: &SavedHostProfile,
-    proxy: Option<&PageProxy>,
-) -> Option<serde_json::Value> {
-    let (url, _) = web_page(host)?;
-    let mut request = serde_json::json!({
-        "key": host.id,
-        "url": url,
-        "title": crate::hosts::saved::saved_host_display_name(host),
-    });
-    if let Some(proxy) = proxy {
-        request["proxy"] = muxus_webview::proxy_url(proxy.port).into();
-        request["forwardId"] = proxy.forward_id.clone().into();
-    }
-    Some(request)
-}
-
-/// The error for a page the window refused.
-pub fn refused_message(host: &SavedHostProfile) -> String {
-    let url = web_page(host).map(|(url, _)| url).unwrap_or_default();
-    format!(
-        "“{}” cannot be opened: {url} is not an address a browser window can show.",
-        crate::hosts::saved::saved_host_display_name(host)
-    )
-}
-
-/// Without a page window a browser cannot be given a proxy: say where the page's proxy runs.
-pub fn browser_proxy_notice(title: &str, port: u16, url: &str) -> String {
-    format!(
-        "SOCKS5 proxy for “{title}” is running on 127.0.0.1:{port}. Set it as your browser's SOCKS5 proxy (with remote DNS) and open {url}. Stop it in the forwarding panel."
-    )
 }
 
 #[cfg(test)]

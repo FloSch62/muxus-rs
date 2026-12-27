@@ -616,18 +616,22 @@ impl AppShell {
         self.tabs_changed(cx);
     }
 
-    /// A saved page from its host's menu: in a browser of this computer ("Open in
-    /// browser"), or where this build shows pages, a window of the page's own ("Open in
-    /// tab"). The browser is only offered for a page reached directly; one behind a gateway
-    /// opens in its window after all (`openPageInItsBrowser`).
+    /// A saved page from its host's menu: handed to a browser of this computer, with the
+    /// page's proxy when it goes through a gateway ("Open in Chrome", `openWebHostInBrowser`),
+    /// or given a tab whatever it says about browsers ("Open in tab",
+    /// `connectSavedHost` with `inTab`).
     fn open_page(&mut self, host: &ManagedHost, in_browser: bool, cx: &mut Context<Self>) {
         let ManagedHost::Profile(entry) = host else {
             return;
         };
-        match web_page(entry) {
-            Some((url, None)) if in_browser => cx.open_url(url),
-            Some(_) => self.open_web_host((**entry).clone(), cx),
-            None => {}
+        if web_page(entry).is_none() {
+            return;
+        }
+        if in_browser {
+            self.open_web_host_in_browser(entry, cx);
+        } else {
+            self.connect_host_in_tab(host, None, cx);
+            self.tabs_changed(cx);
         }
     }
 

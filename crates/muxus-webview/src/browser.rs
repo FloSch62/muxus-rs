@@ -203,18 +203,14 @@ impl BrowserSearch for SystemSearch {
         let Ok(metadata) = std::fs::metadata(file) else {
             return false;
         };
-        if !metadata.is_file() {
-            return false;
-        }
         #[cfg(unix)]
-        {
+        let runs = {
             use std::os::unix::fs::PermissionsExt;
             metadata.permissions().mode() & 0o111 != 0
-        }
+        };
         #[cfg(not(unix))]
-        {
-            true
-        }
+        let runs = true;
+        metadata.is_file() && runs
     }
 
     fn read_head(&self, file: &str) -> Option<String> {

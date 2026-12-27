@@ -145,6 +145,8 @@ pub struct AppShell {
     pub sftp: crate::ui::sftp::SftpState,
     /// Remote desktop and management tabs' views.
     pub session_views: crate::ui::session_views::SessionViews,
+    /// The views of the tabs that show saved web pages (`ui::web_pages`).
+    pub web_pages: crate::ui::web_pages::ShellPages,
     /// Feature dialogs drawn over the window (`ui::overlays`).
     pub overlays: Vec<crate::ui::overlays::Overlay>,
     /// This shell's window, for routing app-wide requests to it.
@@ -255,6 +257,7 @@ impl AppShell {
             host_stats: Default::default(),
             overlays: Vec::new(),
             session_views: HashMap::new(),
+            web_pages: Default::default(),
             sftp: Default::default(),
             tab_scroll: HashMap::new(),
             transfers: HashMap::new(),

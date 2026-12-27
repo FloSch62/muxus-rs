@@ -160,7 +160,7 @@ pub fn install(backend: &Backend, cx: &mut App) {
     );
     muxus_app::features::remote_desktop::init(cx);
     crate::ui::compare::install(backend, cx);
-    crate::ui::web_hosts::install(backend, cx);
+    crate::ui::web_pages::install(backend, cx);
     // Lab topologies in the containerlab viewer, in the same window processes as web pages.
     muxus_app::features::environments::viewer::install(
         backend.paths().user_data.join("web-pages"),
