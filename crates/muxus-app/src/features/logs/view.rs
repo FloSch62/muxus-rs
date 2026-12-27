@@ -243,7 +243,7 @@ impl LogViewerDialog {
         }
         let position = menu::below(&self.level_anchor)?;
         let entity = cx.entity().downgrade();
-        let mut content = menu::paper(theme).min_w(px(LEVEL_WIDTH));
+        let mut content = menu::select_paper(theme).min_w(px(LEVEL_WIDTH));
         for filter in LevelFilter::ALL {
             let entity = entity.clone();
             content = content.child(
@@ -251,6 +251,7 @@ impl LogViewerDialog {
                     SharedString::from(format!("log-level-{filter:?}")),
                     filter.label(),
                 )
+                .option()
                 .selected(filter == self.filter)
                 .on_click(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| this.set_filter(filter, cx));

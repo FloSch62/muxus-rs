@@ -540,7 +540,7 @@ mod tests {
 #[cfg(test)]
 mod platform_tests {
     use super::super::chords::{key_event, parse_chord_on};
-    use super::super::commands::build_commands_for;
+    use super::super::commands::build_commands_on;
     use super::*;
 
     const MAC: KeymapPlatform = KeymapPlatform {
@@ -557,7 +557,7 @@ mod platform_tests {
     };
 
     fn catalog(is_mac: bool) -> &'static [KeyCommand] {
-        Box::leak(build_commands_for(is_mac).into_boxed_slice())
+        Box::leak(build_commands_on(is_mac, false).into_boxed_slice())
     }
 
     struct Keymap {

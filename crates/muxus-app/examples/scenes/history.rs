@@ -1,6 +1,6 @@
 //! Session history on the documentation's demo sandbox, in the state of the
-//! `history` screenshot (`hack/capture.mjs`): web-01's sessions retained,
-//! the running one (after `status` and `tailaccess`) selected.
+//! `history` screenshot (`hack/capture.mjs`): the sessions the capture run left behind,
+//! the running one of web-01 (after `status` and `tailaccess`) selected.
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env TZ=UTC out.png \
@@ -18,11 +18,11 @@ use muxus_app::features::launcher::demo::{DemoSession, demo_env, run_demo, seed_
 /// What the demo host prints for `status` and `tailaccess` (`hack/demo-env.mjs`).
 const STATUS: &[&str] = &[
     "deploy@web-01:~$ status\n",
-    "UNIT                STATE     CPU      MEMORY\n",
-    "edge.service        active    3.1%     218M\n",
-    "nginx.service       active    0.4%     24M\n",
-    "node-exporter       active    0.2%     18M\n",
-    "backup.timer        waiting   -        -\n",
+    "UNIT               STATE     CPU      MEMORY\n",
+    "edge.service       active    3.1%     218M\n",
+    "nginx.service      active    0.4%     24M\n",
+    "node-exporter      active    0.2%     18M\n",
+    "backup.timer       waiting   -        -\n",
     "\n",
     "host      web-01   uptime 12 days   load 0.31 0.28 0.22\n",
     "deploy@web-01:~$ tailaccess\n",
@@ -35,56 +35,59 @@ const STATUS: &[&str] = &[
     "10.20.4.37 - - [12/Mar/2026:09:34:11] \"GET /healthz HTTP/1.1\" 200 12\n",
 ];
 
+/// The sessions the list of the picture shows under the running one, newest first: the
+/// host, the second of 16:09 it began at and its recorded size.
+const LISTED: &[(&str, u32, u64)] = &[
+    ("bastion", 58, 109),
+    ("build-01", 55, 109),
+    ("web-01", 51, 1235),
+    ("web-01", 44, 711),
+    ("web-01", 38, 243),
+    ("web-01", 31, 294),
+    ("web-01", 24, 216),
+];
+
+/// The sessions the capture run's earlier shots left behind, below the fold.
+const EARLIER: u32 = 24;
+
 pub fn main() {
     let query = std::env::var("MUXUS_HISTORY_QUERY").unwrap_or_default();
     let env = demo_env("history", |_| {});
-    // The capture run's earlier shots each left a web-01 session behind.
     let prompt: &[&str] = &["deploy@web-01:~$ status\n"];
-    seed_history(
-        &env.backend,
-        &[
-            DemoSession {
-                host: "web-01",
-                started_at: "2026-10-12T17:40:41.000Z",
-                active: false,
-                reused: false,
-                raw_size: 318,
-                output: prompt,
-            },
-            DemoSession {
-                host: "web-01",
-                started_at: "2026-10-12T17:41:11.000Z",
-                active: false,
-                reused: false,
-                raw_size: 396,
-                output: prompt,
-            },
-            DemoSession {
-                host: "web-01",
-                started_at: "2026-10-12T17:41:32.000Z",
-                active: false,
-                reused: false,
-                raw_size: 345,
-                output: prompt,
-            },
-            DemoSession {
-                host: "web-01",
-                started_at: "2026-10-12T17:41:40.000Z",
-                active: false,
-                reused: false,
-                raw_size: 915,
-                output: prompt,
-            },
-            DemoSession {
-                host: "web-01",
-                started_at: "2026-10-12T17:42:05.000Z",
-                active: true,
-                reused: true,
-                raw_size: 1946,
-                output: STATUS,
-            },
-        ],
+    let mut stamps: Vec<(&str, String, u64)> = (0..EARLIER)
+        .map(|index| {
+            (
+                "web-01",
+                format!("2026-12-22T16:08:{:02}.000Z", index * 2),
+                200 + u64::from(index) * 7,
+            )
+        })
+        .collect();
+    stamps.extend(
+        LISTED.iter().rev().map(|(host, second, size)| {
+            (*host, format!("2026-12-22T16:09:{second:02}.000Z"), *size)
+        }),
     );
+    let mut sessions: Vec<DemoSession<'_>> = stamps
+        .iter()
+        .map(|(host, started_at, raw_size)| DemoSession {
+            host,
+            started_at,
+            active: false,
+            reused: false,
+            raw_size: *raw_size,
+            output: if *host == "web-01" { prompt } else { &[] },
+        })
+        .collect();
+    sessions.push(DemoSession {
+        host: "web-01",
+        started_at: "2026-12-22T16:10:05.000Z",
+        active: true,
+        reused: false,
+        raw_size: 1638,
+        output: STATUS,
+    });
+    seed_history(&env.backend, &sessions);
     let backend = env.backend.clone();
     run_demo(&env, move |window, cx| {
         open_history(backend.clone(), &query, None, window, cx).into()

@@ -7,6 +7,7 @@
 //! `usWeightClass`; requesting `FontWeight(450.)` matches the 450 face.
 
 use std::borrow::Cow;
+use std::io::Write as _;
 
 use gpui_kit::App;
 
@@ -50,6 +51,10 @@ pub fn bundled() -> Vec<Cow<'static, [u8]>> {
 /// Register the bundled fonts with the application's text system.
 pub fn register(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(bundled()) {
-        eprintln!("muxus: could not load the bundled fonts: {error:#}");
+        // A console nobody reads any more must not turn this line into a panic.
+        let _ = writeln!(
+            std::io::stderr(),
+            "muxus: could not load the bundled fonts: {error:#}"
+        );
     }
 }

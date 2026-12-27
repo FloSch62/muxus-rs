@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 
 use muxus_app::features::command_buttons::run::run_command_button;
+use muxus_app::features::desktop::always_on_top;
 use muxus_app::features::settings::vault_secrets::{find_vault_secret, vault_secret_missing};
 use muxus_app::keymap::bindings::{BindingIndex, KeybindingOverrides};
 use muxus_app::keymap::command_buttons::{command_button_commands, command_button_id};
@@ -181,6 +182,14 @@ impl AppShell {
                 self.menu = None;
                 true
             }
+            "app.always-on-top" => match always_on_top::toggle(window, cx) {
+                Some(on) => {
+                    let said = always_on_top::toggled_message(on);
+                    self.show_toast(muxus_ui::theme::Status::Info, said, cx);
+                    true
+                }
+                None => false,
+            },
             "app.settings" => {
                 self.open_settings(None, cx);
                 true

@@ -160,6 +160,8 @@ pub struct Workspaces {
     sync: WorkspaceWindowSync,
     state: WorkspacesState,
     initial: Option<WorkspaceInitialSelection>,
+    /// What the window restores, read ahead of the restore (`preloaded`).
+    preloaded: Option<Task<Result<StartupWorkspace, ApiError>>>,
     started: bool,
     listening: bool,
     stopped: bool,
@@ -189,6 +191,7 @@ impl Workspaces {
             sync: WorkspaceWindowSync::new(bus),
             state: WorkspacesState::default(),
             initial,
+            preloaded: None,
             started: false,
             listening: false,
             stopped: false,
@@ -219,6 +222,23 @@ impl Workspaces {
         cx.notify();
     }
 
+    /// Read what the window restores while it still opens and the password vault is asked
+    /// for (`preloadStartupWorkspace`). [`Self::start`] takes what was read, once; a read that
+    /// failed is asked for again there. A new workspace is not read: the window writes it.
+    pub fn preload_startup(&mut self, cx: &mut Context<Self>) {
+        if self.started || matches!(self.initial, Some(WorkspaceInitialSelection::New { .. })) {
+            return;
+        }
+        let read = fetch_startup_workspace(self.backend.clone(), self.initial.clone());
+        self.preloaded = Some(cx.background_executor().spawn(read));
+    }
+
+    /// The restore has to wait for the user: by then another window may have saved the
+    /// workspace again (`dropPreloadedWorkspace`).
+    pub fn drop_preloaded(&mut self) {
+        self.preloaded = None;
+    }
+
     /// Restore the startup (or latest, or requested) workspace once, then
     /// listen for layout changes (`start`).
     pub fn start(&mut self, cx: &mut Context<Self>) {
@@ -228,9 +248,10 @@ impl Workspaces {
         self.started = true;
         let before_load = self.host.snapshot(cx).serialized;
         let initial = self.initial.clone();
+        let ahead = self.preloaded.take();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let outcome = load_initial(&backend, initial, this.clone(), cx).await;
+            let outcome = load_initial(&backend, initial, ahead, this.clone(), cx).await;
             let _ = this.update(cx, |this, cx| this.finish_start(outcome, before_load, cx));
         })
         .detach();
@@ -1042,19 +1063,86 @@ struct StartOutcome {
     catalog_changed: bool,
 }
 
+/// What a window starts with (`StartupWorkspace`).
+struct StartupWorkspace {
+    summaries: Vec<WorkspaceSummary>,
+    /// The workspace the window restores; none when it starts empty.
+    workspace: Option<WorkspaceRecord>,
+}
+
+/// The list of workspaces and the one to restore, read at the same time so that they agree
+/// (`fetchStartupWorkspace`).
+async fn fetch_startup_workspace(
+    backend: Backend,
+    selection: Option<WorkspaceInitialSelection>,
+) -> Result<StartupWorkspace, ApiError> {
+    use futures_lite::future::try_zip;
+    match selection {
+        Some(WorkspaceInitialSelection::Blank | WorkspaceInitialSelection::New { .. }) => {
+            Ok(StartupWorkspace {
+                summaries: backend.workspaces().await?,
+                workspace: None,
+            })
+        }
+        Some(WorkspaceInitialSelection::Open { id }) => {
+            let (summaries, workspace) =
+                try_zip(backend.workspaces(), backend.workspace(&id)).await?;
+            Ok(StartupWorkspace {
+                summaries,
+                workspace: Some(workspace),
+            })
+        }
+        Some(WorkspaceInitialSelection::OpenName { name }) => {
+            let summaries = backend.workspaces().await?;
+            let target = js_trim(&name).to_lowercase();
+            let by_id: Vec<&WorkspaceSummary> = summaries
+                .iter()
+                .filter(|candidate| candidate.id.to_lowercase() == target)
+                .collect();
+            let matches = if by_id.is_empty() {
+                summaries
+                    .iter()
+                    .filter(|candidate| js_trim(&candidate.name).to_lowercase() == target)
+                    .collect()
+            } else {
+                by_id
+            };
+            let workspace = match matches.as_slice() {
+                [only] => Some(backend.workspace(&only.id).await?),
+                _ => None,
+            };
+            Ok(StartupWorkspace {
+                summaries,
+                workspace,
+            })
+        }
+        None => {
+            let (summaries, (startup, latest)) = try_zip(
+                backend.workspaces(),
+                try_zip(backend.startup_workspace(), backend.latest_workspace()),
+            )
+            .await?;
+            Ok(StartupWorkspace {
+                summaries,
+                workspace: startup.or(latest),
+            })
+        }
+    }
+}
+
 async fn load_initial(
     backend: &Backend,
     initial: Option<WorkspaceInitialSelection>,
+    ahead: Option<Task<Result<StartupWorkspace, ApiError>>>,
     this: WeakEntity<Workspaces>,
     cx: &mut AsyncApp,
 ) -> Result<StartOutcome, ApiError> {
     let mut persisted_source = String::new();
     let mut restore_saved = true;
     let mut catalog_changed = false;
-    let catalog_request = backend.workspaces();
     let (catalog, workspace) = match initial {
         Some(WorkspaceInitialSelection::New { id, name }) => {
-            let catalog = catalog_request.await?;
+            let catalog = backend.workspaces().await?;
             let snapshot = this
                 .update(cx, |this, cx| this.host.snapshot(cx))
                 .map_err(|_| ApiError::internal("the window closed"))?;
@@ -1074,39 +1162,17 @@ async fn load_initial(
             restore_saved = false;
             (catalog, Some(workspace))
         }
-        Some(WorkspaceInitialSelection::Open { id }) => {
-            let workspace = backend.workspace(&id);
-            (catalog_request.await?, Some(workspace.await?))
-        }
-        Some(WorkspaceInitialSelection::OpenName { name }) => {
-            let catalog = catalog_request.await?;
-            let target = js_trim(&name).to_lowercase();
-            let by_id: Vec<&WorkspaceSummary> = catalog
-                .iter()
-                .filter(|candidate| candidate.id.to_lowercase() == target)
-                .collect();
-            let matches = if by_id.is_empty() {
-                catalog
-                    .iter()
-                    .filter(|candidate| js_trim(&candidate.name).to_lowercase() == target)
-                    .collect()
-            } else {
-                by_id
+        selection => {
+            // What was read ahead is used once; a read that failed is asked for again.
+            let read_ahead = match ahead {
+                Some(ahead) => ahead.await.ok(),
+                None => None,
             };
-            let workspace = match matches.as_slice() {
-                [only] => Some(backend.workspace(&only.id).await?),
-                _ => None,
+            let read = match read_ahead {
+                Some(read) => read,
+                None => fetch_startup_workspace(backend.clone(), selection).await?,
             };
-            (catalog, workspace)
-        }
-        Some(WorkspaceInitialSelection::Blank) => (catalog_request.await?, None),
-        None => {
-            let startup = backend.startup_workspace();
-            let latest = backend.latest_workspace();
-            let catalog = catalog_request.await?;
-            let startup = startup.await?;
-            let latest = latest.await?;
-            (catalog, startup.or(latest))
+            (read.summaries, read.workspace)
         }
     };
 

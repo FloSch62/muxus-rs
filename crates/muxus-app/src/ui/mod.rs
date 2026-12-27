@@ -203,7 +203,8 @@ pub fn run() {
     let development = location.paths.development;
     if use_backend {
         if let Err(error) = location.create_folder() {
-            eprintln!(
+            // Whoever started the app may read its console no longer.
+            muxus_os::console_error!(
                 "could not create {}: {error}",
                 location.paths.user_data.display()
             );
@@ -296,6 +297,7 @@ pub fn run() {
             };
             muxus_ui::init(mode, cx);
             muxus_app::features::desktop::app_menu::install(cx);
+            desktop::install(cx);
             // The taskbar jump list (Windows) or Dock menu (macOS). Windows need the jump
             // list's AppUserModelID before the first of them opens; the menu itself follows
             // once the backend runs.

@@ -95,7 +95,7 @@ pub fn toast_with_details(
         Some(shell) => shell.update(cx, |shell, cx| {
             shell.show_toast_with_details(status, message, details, cx)
         }),
-        None => eprintln!("{message}"),
+        None => muxus_os::console_error!("{message}"),
     }
 }
 

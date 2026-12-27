@@ -23,9 +23,12 @@ use muxus_ui::widgets::tooltip::AnchorBounds;
 use muxus_ui::widgets::{Button, ButtonColor, Checkbox, Chip, IconButton, TextField};
 
 use super::model::MultiExec;
+use crate::features::launcher::catalog::running_tab_folder;
 use crate::features::launcher::kit::{follow_anchor, overline, text};
 use crate::keymap::bindings::KeybindingOverrides;
 use crate::keymap::hints::chord_label;
+use crate::state::tab_canvas::split_tab_ids;
+use crate::state::tab_titles::tab_title;
 use crate::state::tabs::{TabsState, TerminalTab, is_multi_exec_target};
 use crate::state::workspace_layout::visible_tab_ids;
 
@@ -33,8 +36,19 @@ use crate::state::workspace_layout::visible_tab_ids;
 #[derive(Clone, Debug, Default)]
 struct TabsView {
     connected: Vec<TerminalTab>,
+    /// The connected terminals of the split in focus (`splitTabIds`).
+    split: Vec<String>,
     visible: Vec<String>,
-    active_pane_id: String,
+}
+
+/// Where a listed terminal is, so that two on one host can be told apart (`targetDetail`).
+fn target_detail(folder: Option<&str>, in_split: bool) -> String {
+    match (folder.filter(|folder| !folder.is_empty()), in_split) {
+        (None, true) => "Current split".to_owned(),
+        (None, false) => "Live session".to_owned(),
+        (Some(folder), true) => format!("{folder} · current split"),
+        (Some(folder), false) => folder.to_owned(),
+    }
 }
 
 pub struct MultiExecControl {
@@ -99,11 +113,14 @@ impl MultiExecControl {
             .collect();
         let ids: HashSet<&str> = connected.iter().map(|tab| tab.id.as_str()).collect();
         self.tabs = TabsView {
+            split: split_tab_ids(tabs)
+                .into_iter()
+                .filter(|id| ids.contains(id.as_str()))
+                .collect(),
             visible: visible_tab_ids(&tabs.root, tabs.zoomed_pane_id.as_deref())
                 .into_iter()
                 .filter(|id| ids.contains(id.as_str()))
                 .collect(),
-            active_pane_id: tabs.active_pane_id.clone(),
             connected,
         };
         cx.notify();
@@ -266,13 +283,9 @@ impl MultiExecControl {
             paper = paper.child(groups).child(divider(theme));
         }
 
-        let current_pane: Vec<String> = self
-            .tabs
-            .connected
-            .iter()
-            .filter(|tab| tab.pane_id == self.tabs.active_pane_id)
-            .map(|tab| tab.id.clone())
-            .collect();
+        // Every connected terminal the tab view in focus has on screen.
+        let current_pane: Vec<String> = self.tabs.split.clone();
+        let in_split: HashSet<&str> = self.tabs.split.iter().map(String::as_str).collect();
         let visible = self.tabs.visible.clone();
         let all = self.connected_ids();
         let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
@@ -358,14 +371,13 @@ impl MultiExecControl {
                             .bg(dot),
                     )
                     .child(list_item_text(
-                        text(tab.title.clone(), t.body2, p.text.primary),
+                        text(tab_title(tab).to_owned(), t.body2, p.text.primary),
                         Some(
                             text(
-                                if tab.pane_id == self.tabs.active_pane_id {
-                                    "Current split"
-                                } else {
-                                    "Live session"
-                                },
+                                target_detail(
+                                    running_tab_folder(tab).as_deref(),
+                                    in_split.contains(tab.id.as_str()),
+                                ),
                                 t.body2,
                                 p.text.secondary,
                             )
@@ -406,8 +418,12 @@ impl MultiExecControl {
                         TextField::new("multi-exec-group-name", &self.group_name).full_width(),
                     ))
                     .child(
+                        // Beside a field that takes the whole width the button gives way down
+                        // to its least width (64px): the content keeps its size, and what is
+                        // left of the padding is 5px a side.
                         Button::new("multi-exec-save", "Save")
                             .outlined()
+                            .padding_x(5.)
                             .start_icon("SaveOutlined")
                             .disabled(!has_name)
                             .on_click(move |_, window, cx| {
@@ -534,5 +550,43 @@ impl Render for MultiExecControl {
             ));
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::tabs::IdGen;
+    use crate::state::workspace_layout::PaneDirection;
+    use muxus_core::protocol::{SessionProfile, SshProfile};
+
+    #[test]
+    fn tells_two_terminals_on_one_host_apart_by_their_folder() {
+        assert_eq!(target_detail(None, true), "Current split");
+        assert_eq!(target_detail(None, false), "Live session");
+        assert_eq!(target_detail(Some(""), false), "Live session");
+        assert_eq!(
+            target_detail(Some("/srv/www"), true),
+            "/srv/www · current split"
+        );
+        assert_eq!(target_detail(Some("/srv/www"), false), "/srv/www");
+    }
+
+    #[test]
+    fn this_split_is_every_terminal_the_tab_view_in_focus_shows() {
+        let mut tabs = TabsState::with_pane("pane", IdGen::sequential());
+        tabs.set_grouped(true);
+        let web = tabs.open(SessionProfile::Ssh(SshProfile::new("web-01")), "web-01");
+        let db = tabs.open(SessionProfile::Ssh(SshProfile::new("db-01")), "db-01");
+        tabs.show_beside(&db, PaneDirection::Right, Some(&web), None);
+        let other = tabs.open(SessionProfile::Ssh(SshProfile::new("cache-01")), "cache-01");
+        // The tab in focus stands alone: it is its own split.
+        assert_eq!(split_tab_ids(&tabs), std::slice::from_ref(&other));
+        tabs.activate(&db);
+        let mut split = split_tab_ids(&tabs);
+        split.sort();
+        let mut both = vec![web, db];
+        both.sort();
+        assert_eq!(split, both);
     }
 }
