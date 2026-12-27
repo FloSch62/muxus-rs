@@ -1718,6 +1718,9 @@ impl Handler for Hooks<'_> {
             self.term.grid.raw.decompress_all();
         }
         let top = -(above as i32);
+        // The line after those keeps what it is, a continuation or none: the engine has that
+        // mark in the last cell of the row before it.
+        let after = (again > 0 && top + again != first).then(|| self.wraps(top + again - 1));
         for row in (first..rows).chain(top..top + again) {
             for col in 0..cols {
                 self.term.grid[pos(row, col)] = cell;
@@ -1732,6 +1735,9 @@ impl Handler for Hooks<'_> {
             if self.marks.hidden.is_some() {
                 self.shadow(row, |whole, _| whole.fill(&whole_cell, false));
             }
+        }
+        if let Some(on) = after {
+            self.set_wraps(top + again - 1, on);
         }
         self.term.grid.cursor.pos = pos(first, 0);
         self.term.grid.cursor.should_wrap = false;
