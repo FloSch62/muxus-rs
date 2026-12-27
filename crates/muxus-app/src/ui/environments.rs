@@ -99,8 +99,10 @@ impl AppShell {
                             cx,
                         );
                     }
-                    // Both are for whoever keeps the hosts' Rex and tmux sessions.
-                    EnvironmentsHubEvent::Read { .. } | EnvironmentsHubEvent::Released(_) => {}
+                    EnvironmentsHubEvent::Read { host, found } => {
+                        this.rex_panel_read(host, found, cx)
+                    }
+                    EnvironmentsHubEvent::Released(dial) => this.rex_take_over(dial, cx),
                 },
             ),
         ];
@@ -180,6 +182,21 @@ impl AppShell {
         hub.update(cx, |hub, cx| {
             hub.set_catalog(catalog.ssh.hosts, catalog.profiles, cx)
         });
+        self.rex_catalog_loaded(cx);
+    }
+
+    /// Which hosts' sessions the sidebar does not list: the panel offers to list them again.
+    pub(crate) fn set_environments_kept_hidden(
+        &mut self,
+        hidden: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = self
+            .environments_slot(cx, cx.entity_id())
+            .and_then(|slot| slot.panel.clone());
+        if let Some(panel) = panel {
+            panel.update(cx, |panel, cx| panel.set_kept_hidden(hidden, cx));
+        }
     }
 
     fn push_environment_marks(&mut self, cx: &mut Context<Self>) {
@@ -256,6 +273,8 @@ impl AppShell {
             Some(panel) => panel,
             None => {
                 let panel = environments_panel(hub, window, cx);
+                let hidden = self.rex_hidden_hosts(cx);
+                panel.update(cx, |panel, cx| panel.set_kept_hidden(hidden, cx));
                 let subscription = cx.subscribe_in(
                     &panel,
                     window,
@@ -293,9 +312,8 @@ impl AppShell {
             ),
             // The panel's own width follows; the sidebar it is mounted in may make room too.
             EnvironmentsPanelEvent::Fill(_) => cx.notify(),
-            // What a line of Rex or tmux sessions asks for is the Rex hub's to carry out
-            // (`RexHub::request`): the window has none yet.
-            EnvironmentsPanelEvent::Kept(_) => {}
+            // What a line of Rex or tmux sessions asks for is the Rex hub's to carry out.
+            EnvironmentsPanelEvent::Kept(request) => self.rex_request((**request).clone(), cx),
         }
     }
 
@@ -334,9 +352,8 @@ impl AppShell {
                     hub.update(cx, |hub, cx| hub.show_host(*host, cx));
                 }
             }
-            // A kept terminal is the Rex hub's to attach to (`RexHub::request`): the window
-            // has none yet.
-            EnvironmentLaunch::Kept(_) => {}
+            // A kept terminal is the Rex hub's to attach to.
+            EnvironmentLaunch::Kept(request) => self.rex_request(*request, cx),
         }
     }
 

@@ -25,6 +25,7 @@ mod perf;
 mod prefs;
 mod program_status;
 mod prompts;
+mod rex;
 mod scenes;
 mod scripts;
 mod session_views;

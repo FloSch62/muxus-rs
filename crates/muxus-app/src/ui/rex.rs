@@ -1,0 +1,720 @@
+//! The window's Rex and tmux sessions: the hub that reads the servers and remembers their
+//! hosts ([`RexHub`]), and what joins it to the window: the tabs it opens and follows, the
+//! questions it puts to the person, the sidebar's and the panel's asks, the terminals of the
+//! tabs a server keeps, and the lists that show what it holds (`rex-sessions.ts`,
+//! `rex-tabs.ts` and `environments.ts` as `main.tsx`, `DialogHost.tsx` and the sidebar
+//! use them).
+//!
+//! Each window's hub lives in a global keyed by the window's shell, as its Workloads hub
+//! does, so the shell's own state stays as it was.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use muxus_app::features::environments::hub::{KeptLogins, ReleasedDial};
+use muxus_app::features::environments::model::{
+    EnvironmentHost, LOCAL_ENVIRONMENT_KEY, environment_host_for_managed,
+};
+use muxus_app::features::forwarding::start::DialPrompt;
+use muxus_app::features::rex::RexPrefs;
+use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk};
+use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
+use muxus_app::features::rex::hosts::{
+    KeptFound, PlaceEdge, RexLink, RexLinkReason, RexLinkState, rex_record_host,
+};
+use muxus_app::features::rex::hub::{
+    DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
+};
+use muxus_app::features::rex::open::{LinkForward, RexOpenQuestion};
+use muxus_app::features::rex::section::RexRequest;
+use muxus_app::features::rex::sessions::{KeptAction, KeptReading, RexHostAdded};
+use muxus_app::features::rex::tabs::connect_in_rex;
+use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
+use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
+use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
+use muxus_app::session::link::LinkInput;
+use muxus_app::state::tab_state::Edge;
+use muxus_core::rex::{KeptActionResponse, RexSession, RexTerminalInfo};
+use muxus_session::environments::EnvironmentSource;
+use muxus_session::{ApiResult, Backend};
+use muxus_ui::gpui_kit::{
+    App, AppContext, Context, Entity, EntityId, Global, Subscription, Window,
+};
+use muxus_ui::theme::Status;
+
+use crate::ui::prompts::{PromptReply, SessionPrompt};
+use crate::ui::shell::AppShell;
+use crate::ui::sidebar_menus::KeptAsk;
+
+/// The dialog a question of the hub is shown in.
+const QUESTION: &str = "rex-question";
+
+/// A question waiting for its answer.
+enum Question {
+    /// One of the hub's own (`rex-sessions.ts`'s confirmations and name prompts).
+    Rex(Box<RexAsk>),
+    /// Whether a link a program in a kept terminal asked for is opened.
+    Link {
+        tab_id: String,
+        question: RexOpenQuestion,
+    },
+}
+
+/// What the hub was last told of the window.
+#[derive(Clone, PartialEq, Default)]
+struct Told {
+    prefs: Option<RexPrefs>,
+    keepalive: f64,
+    visible: bool,
+    active: bool,
+}
+
+/// One window's hub.
+struct Slot {
+    hub: Entity<RexHub>,
+    told: Told,
+    /// The hosts the lists on screen show, by key, as the hub was last told to watch them.
+    watched: Option<Vec<String>>,
+    /// The connections of the Workloads panel the hub was last told of.
+    dialed: HashMap<String, String>,
+    /// The questions to show, in the order they were asked, and the one on screen.
+    waiting: VecDeque<Question>,
+    asking: Option<Question>,
+    _subscriptions: Vec<Subscription>,
+    _follow: muxus_ui::gpui_kit::Task<()>,
+}
+
+#[derive(Default)]
+struct WindowRex(HashMap<EntityId, Slot>);
+
+impl Global for WindowRex {}
+
+fn slot(cx: &App, id: EntityId) -> Option<&Slot> {
+    cx.try_global::<WindowRex>()
+        .and_then(|windows| windows.0.get(&id))
+}
+
+fn slot_mut(cx: &mut App, id: EntityId) -> Option<&mut Slot> {
+    if !cx.has_global::<WindowRex>() {
+        return None;
+    }
+    cx.global_mut::<WindowRex>().0.get_mut(&id)
+}
+
+/// The backend as one window's hub asks it. It says when what is remembered of the hosts was
+/// written, so every other window reads it again: the client state tells nobody of a change
+/// (`followRexHostsFromOtherWindows`).
+struct WindowApi {
+    backend: Backend,
+    wrote: async_channel::Sender<()>,
+}
+
+impl RexApi for WindowApi {
+    fn sessions(&self, source: EnvironmentSource, fresh: bool) -> Later<ApiResult<KeptReading>> {
+        RexApi::sessions(&self.backend, source, fresh)
+    }
+
+    fn act(
+        &self,
+        source: EnvironmentSource,
+        action: KeptAction,
+    ) -> Later<ApiResult<KeptActionResponse>> {
+        RexApi::act(&self.backend, source, action)
+    }
+
+    fn dial(&self, request: DialRequest) -> Later<Result<Dialed, DialError>> {
+        RexApi::dial(&self.backend, request)
+    }
+
+    fn forward(&self, conn_id: String, target: LinkForward) -> Later<Result<u16, String>> {
+        RexApi::forward(&self.backend, conn_id, target)
+    }
+
+    fn stored_hosts(&self) -> Later<ApiResult<Option<String>>> {
+        RexApi::stored_hosts(&self.backend)
+    }
+
+    fn store_hosts(&self, stored: String) -> Later<ApiResult<()>> {
+        let written = RexApi::store_hosts(&self.backend, stored);
+        let wrote = self.wrote.clone();
+        Box::pin(async move {
+            let result = written.await;
+            let _ = wrote.try_send(());
+            result
+        })
+    }
+}
+
+fn kept_link(link: &RexLink) -> KeptLink {
+    KeptLink {
+        state: match link.state {
+            RexLinkState::Live => KeptLinkState::Live,
+            RexLinkState::Connecting => KeptLinkState::Connecting,
+            RexLinkState::Offline => KeptLinkState::Offline,
+        },
+        reason: link.reason.map(|reason| match reason {
+            RexLinkReason::Login => KeptLinkReason::Login,
+            RexLinkReason::Unreachable => KeptLinkReason::Unreachable,
+        }),
+        problem: link.problem.clone(),
+    }
+}
+
+impl AppShell {
+    /// This window's hub, created on first use (`None` without the backend).
+    pub fn rex_hub(&mut self, cx: &mut Context<Self>) -> Option<Entity<RexHub>> {
+        let id = cx.entity_id();
+        if let Some(slot) = slot(cx, id) {
+            return Some(slot.hub.clone());
+        }
+        let backend = self.data.backend()?;
+        let (wrote, written) = async_channel::unbounded();
+        let api: Rc<dyn RexApi> = Rc::new(WindowApi { backend, wrote });
+        let hub = cx.new(|cx| {
+            let mut hub = RexHub::new(api, cx);
+            // The window shows a login's questions in its own dialogs.
+            hub.set_can_ask(true);
+            hub
+        });
+        let subscriptions = vec![
+            cx.observe(&hub, |this, _, cx| this.rex_hosts_changed(cx)),
+            cx.subscribe(&hub, |this, _, event: &RexHubEvent, cx| {
+                this.on_rex_event(event, cx)
+            }),
+        ];
+        // Another window reads what this one wrote, once it is written.
+        let follow = cx.spawn(async move |_, cx| {
+            while written.recv().await.is_ok() {
+                cx.update(|cx| {
+                    let others: Vec<Entity<RexHub>> = cx
+                        .try_global::<WindowRex>()
+                        .map(|windows| {
+                            windows
+                                .0
+                                .iter()
+                                .filter(|(window, _)| **window != id)
+                                .map(|(_, slot)| slot.hub.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for other in others {
+                        other.update(cx, |hub, cx| hub.reload(cx));
+                    }
+                });
+            }
+        });
+        cx.on_release(move |_, cx| {
+            if slot(cx, id).is_some() {
+                cx.global_mut::<WindowRex>().0.remove(&id);
+            }
+        })
+        .detach();
+        cx.default_global::<WindowRex>().0.insert(
+            id,
+            Slot {
+                hub: hub.clone(),
+                told: Told::default(),
+                watched: None,
+                dialed: HashMap::new(),
+                waiting: VecDeque::new(),
+                asking: None,
+                _subscriptions: subscriptions,
+                _follow: follow,
+            },
+        );
+        Some(hub)
+    }
+
+    /// The hub of a window that has one already.
+    fn rex_hub_now(&self, cx: &Context<Self>) -> Option<Entity<RexHub>> {
+        slot(cx, cx.entity_id()).map(|slot| slot.hub.clone())
+    }
+
+    /// The hosts whose sessions were taken out of the sidebar, by key.
+    pub(crate) fn rex_hidden_hosts(&self, cx: &Context<Self>) -> Vec<String> {
+        let Some(hub) = self.rex_hub_now(cx) else {
+            return Vec::new();
+        };
+        hub.read(cx)
+            .hosts()
+            .hosts
+            .values()
+            .filter(|record| record.hidden == Some(true))
+            .map(|record| record.key.clone())
+            .collect()
+    }
+
+    /// Before each frame: the hub hears of the preferences, of the window coming back and of
+    /// its tabs, and the next question is shown. Cheap when nothing changed.
+    pub fn sync_rex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hub) = self.rex_hub(cx) else {
+            return;
+        };
+        let id = cx.entity_id();
+        let told = Told {
+            prefs: Some(RexPrefs::from(&self.prefs)),
+            keepalive: self.prefs.ssh_keepalive_interval_seconds,
+            visible: self.window_visible,
+            active: self.window_active,
+        };
+        let before = slot(cx, id)
+            .map(|slot| slot.told.clone())
+            .unwrap_or_default();
+        if before != told {
+            hub.update(cx, |hub, cx| {
+                if before.prefs != told.prefs
+                    && let Some(prefs) = told.prefs.clone()
+                {
+                    hub.set_prefs(prefs, cx);
+                }
+                hub.set_keepalive(told.keepalive);
+                if before.visible != told.visible {
+                    hub.set_visible(told.visible, cx);
+                }
+                // Back at the window, perhaps on another network: hosts that were out of
+                // reach are worth another try.
+                if told.active && !before.active && before.prefs.is_some() {
+                    hub.came_back(cx);
+                }
+            });
+            if let Some(slot) = slot_mut(cx, id) {
+                slot.told = told;
+            }
+        }
+        self.sync_rex_tabs(cx);
+        self.sync_rex_logins(&hub, cx);
+        self.show_rex_question(window, cx);
+    }
+
+    /// The tabs changed: the hub follows them.
+    pub fn sync_rex_tabs(&mut self, cx: &mut Context<Self>) {
+        if let Some(hub) = self.rex_hub_now(cx) {
+            let tabs = &self.tabs;
+            hub.update(cx, |hub, cx| hub.sync_tabs(tabs, cx));
+        }
+    }
+
+    /// The Workloads panel and the hub read over each other's logins instead of making
+    /// their own (`environmentSource` looks at `dials` and at `kept`).
+    fn sync_rex_logins(&mut self, hub: &Entity<RexHub>, cx: &mut Context<Self>) {
+        let Some(panel) = self.environments_hub(cx) else {
+            return;
+        };
+        let id = cx.entity_id();
+        let dialed = panel.read(cx).dialed();
+        if slot(cx, id).is_some_and(|slot| slot.dialed != dialed) {
+            hub.update(cx, |hub, _| hub.set_panel_connections(dialed.clone()));
+            if let Some(slot) = slot_mut(cx, id) {
+                slot.dialed = dialed;
+            }
+        }
+        let kept = {
+            let hub = hub.read(cx);
+            KeptLogins {
+                connections: hub.kept_connections(),
+                current: hub
+                    .hosts()
+                    .hosts
+                    .keys()
+                    .filter(|key| hub.keeps_rex_current(key))
+                    .cloned()
+                    .collect::<HashSet<String>>(),
+            }
+        };
+        panel.update(cx, |panel, cx| panel.set_kept_logins(kept, cx));
+    }
+
+    /// What the hub holds changed: the lists that show it follow.
+    fn rex_hosts_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = self.rex_hub_now(cx) else {
+            return;
+        };
+        let (item, links) = {
+            let hosts = hub.read(cx).hosts();
+            let links: HashMap<String, KeptLink> = hosts
+                .links
+                .iter()
+                .map(|(key, link)| (key.clone(), kept_link(link)))
+                .collect();
+            (hosts.stored(), links)
+        };
+        self.set_kept_hosts(&item, links, cx);
+        let hidden = self.rex_hidden_hosts(cx);
+        self.set_environments_kept_hidden(hidden, cx);
+        cx.notify();
+    }
+
+    /// The host a key of the lists stands for: the sidebar's host of that key, or else the
+    /// one that was remembered (`listRexHosts`).
+    pub(crate) fn rex_host(&self, key: &str, cx: &Context<Self>) -> Option<EnvironmentHost> {
+        if key == LOCAL_ENVIRONMENT_KEY {
+            return Some(EnvironmentHost::local());
+        }
+        self.sidebar
+            .read(cx)
+            .all_hosts()
+            .iter()
+            .filter_map(environment_host_for_managed)
+            .find(|host| host.key == key)
+            .or_else(|| {
+                let hub = self.rex_hub_now(cx)?;
+                hub.read(cx).hosts().hosts.get(key).map(rex_record_host)
+            })
+    }
+
+    /// The hosts whose sessions the lists on screen show: the hub looks at them now and
+    /// every few seconds (`watch` of `useSidebarSessions.ts`).
+    pub(crate) fn watch_rex_hosts(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        let Some(hub) = self.rex_hub(cx) else {
+            return;
+        };
+        let id = cx.entity_id();
+        if slot(cx, id).is_some_and(|slot| slot.watched.as_ref() == Some(&keys)) {
+            return;
+        }
+        let hosts: Vec<EnvironmentHost> = keys
+            .iter()
+            .filter_map(|key| self.rex_host(key, cx))
+            .collect();
+        hub.update(cx, |hub, cx| hub.watch(hosts, cx));
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.watched = Some(keys);
+        }
+    }
+
+    /// The sidebar's hosts were read again: the hosts on screen may connect another way now.
+    pub(crate) fn rex_catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.watched = None;
+        }
+    }
+
+    fn on_rex_event(&mut self, event: &RexHubEvent, cx: &mut Context<Self>) {
+        match event {
+            RexHubEvent::Toast(toast) => {
+                let status = match toast.kind {
+                    ToastKind::Info => Status::Info,
+                    ToastKind::Warning => Status::Warning,
+                    ToastKind::Error => Status::Error,
+                };
+                self.show_toast_with_details(
+                    status,
+                    toast.message.clone(),
+                    toast.details.clone().map(Into::into),
+                    cx,
+                );
+            }
+            // The hub goes on from the tabs as they are after the change.
+            RexHubEvent::Tabs(change) => {
+                change.apply(&mut self.tabs);
+                self.tabs_changed(cx);
+            }
+            RexHubEvent::Prompt { id, prompt, reply } => {
+                let prompt = match prompt.clone() {
+                    DialPrompt::Auth(info) => SessionPrompt::Auth(info),
+                    DialPrompt::HostKey(challenge) => SessionPrompt::HostKey(challenge),
+                };
+                self.queue_prompt(
+                    format!("rex-prompt:{id}"),
+                    prompt,
+                    Some(PromptReply::Tunnel(reply.clone())),
+                    cx,
+                );
+            }
+            RexHubEvent::PromptWithdrawn { id } => {
+                self.close_prompts_of(&format!("rex-prompt:{id}"), cx)
+            }
+            RexHubEvent::DiscardEditors { tab_ids, reply } => {
+                let reply = reply.clone();
+                // Nothing can ask: nothing is unsaved in a window without its dialogs.
+                let Some(context) = self.closing_context(cx) else {
+                    let _ = reply.try_send(true);
+                    return;
+                };
+                let tab_ids = tab_ids.clone();
+                cx.spawn(async move |_, _| {
+                    let discard = confirm_discard_remote_editors(tab_ids, context).await;
+                    let _ = reply.send(discard).await;
+                })
+                .detach();
+            }
+            RexHubEvent::Read { host, reading } => {
+                if let Some(panel) = self.environments_hub(cx) {
+                    panel.update(cx, |panel, cx| panel.show_kept_reading(host, reading, cx));
+                }
+            }
+            RexHubEvent::Disconnected { key, .. } => {
+                // The panel no longer reads over the connection that went.
+                if let Some(hub) = self.rex_hub_now(cx) {
+                    self.sync_rex_logins(&hub, cx);
+                }
+                if let Some(panel) = self.environments_hub(cx) {
+                    panel.update(cx, |panel, cx| panel.mark_disconnected(key, cx));
+                }
+            }
+            RexHubEvent::Reply { tab_id, message } => {
+                self.send_to_session(tab_id, LinkInput::Message(Box::new(message.clone())), cx);
+            }
+            RexHubEvent::AskLink { tab_id, question } => self.ask_rex(
+                Question::Link {
+                    tab_id: tab_id.clone(),
+                    question: question.clone(),
+                },
+                cx,
+            ),
+            RexHubEvent::OpenLink(url) => cx.open_url(url),
+            RexHubEvent::SetOpenLinks(open) => {
+                self.prefs.rex_open_links = *open;
+                self.prefs_changed(cx);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Questions
+    // -----------------------------------------------------------------------
+
+    fn ask_rex(&mut self, question: Question, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.waiting.push_back(question);
+            cx.notify();
+        }
+    }
+
+    /// Do what was asked for, or put the question it takes first before the person.
+    pub(crate) fn rex_asked(&mut self, asked: Asked, cx: &mut Context<Self>) {
+        match asked {
+            Asked::Nothing => {}
+            Asked::Do(deed) => {
+                if let Some(hub) = self.rex_hub(cx) {
+                    hub.update(cx, |hub, cx| hub.rex_do(*deed, cx));
+                }
+            }
+            Asked::Ask(ask) => self.ask_rex(Question::Rex(ask), cx),
+        }
+    }
+
+    /// What a line of the Workloads panel, an entry of the quick launcher or a menu asks of
+    /// the servers (`RexHub::request`).
+    pub fn rex_request(&mut self, request: RexRequest, cx: &mut Context<Self>) {
+        let Some(hub) = self.rex_hub(cx) else {
+            return;
+        };
+        if let Some(ask) = hub.update(cx, |hub, cx| hub.request(request, cx)) {
+            self.ask_rex(Question::Rex(ask), cx);
+        }
+    }
+
+    /// Show the next question, one at a time.
+    fn show_rex_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let Some(slot) = slot_mut(cx, id) else {
+            return;
+        };
+        if slot.asking.is_some() {
+            return;
+        }
+        let Some(question) = slot.waiting.pop_front() else {
+            return;
+        };
+        let dialog = match &question {
+            Question::Rex(ask) => {
+                let asked = ask.question.clone();
+                cx.new(|cx| RexDialog::new(asked, window, cx))
+            }
+            Question::Link { question, .. } => {
+                let asked = question.clone();
+                cx.new(|cx| RexDialog::new(asked, window, cx))
+            }
+        };
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.asking = Some(question);
+        }
+        self.mount_overlay(
+            QUESTION,
+            dialog,
+            window,
+            cx,
+            |this, _, event: &RexDialogEvent, window, cx| this.on_rex_answer(event, window, cx),
+        );
+    }
+
+    fn on_rex_answer(
+        &mut self,
+        event: &RexDialogEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = cx.entity_id();
+        let Some(question) = slot_mut(cx, id).and_then(|slot| slot.asking.take()) else {
+            return;
+        };
+        self.close_overlay(QUESTION, window, cx);
+        let Some(hub) = self.rex_hub(cx) else {
+            return;
+        };
+        match (question, event) {
+            (Question::Link { tab_id, .. }, RexDialogEvent::Link { confirmed, ticked }) => {
+                hub.update(cx, |hub, cx| {
+                    hub.rex_open_answered(&tab_id, *confirmed, *ticked, cx)
+                });
+            }
+            (Question::Link { tab_id, .. }, _) => {
+                hub.update(cx, |hub, cx| {
+                    hub.rex_open_answered(&tab_id, false, false, cx)
+                });
+            }
+            (Question::Rex(ask), event) => {
+                let answer = event.answer().unwrap_or(RexAnswer::Dismissed);
+                // The box of the question was ticked: it is not asked again.
+                if hub.update(cx, |hub, cx| hub.rex_answered(*ask, answer, cx)) {
+                    self.prefs.confirm_rex_end = false;
+                    self.prefs_changed(cx);
+                }
+                // The gear beside the close choice: where what the close button does is set.
+                if matches!(event, RexDialogEvent::ChangeDefault) {
+                    self.open_settings(Some(SettingsTarget::section(SettingsSection::Rex)), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // The Workloads panel
+    // -----------------------------------------------------------------------
+
+    /// The panel read a host: what it said of its Rex and its tmux is remembered, so the
+    /// sidebar lists it (`discoverHost`).
+    pub(crate) fn rex_panel_read(
+        &mut self,
+        host: &EnvironmentHost,
+        found: &KeptFound,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(hub) = self.rex_hub(cx) {
+            hub.update(cx, |hub, cx| hub.remember(host, found, cx));
+        }
+    }
+
+    /// The panel closed and lets go of a login: a host whose sessions are kept current
+    /// needs it after that (`releaseEnvironmentDials`).
+    pub(crate) fn rex_take_over(&mut self, released: &ReleasedDial, cx: &mut Context<Self>) {
+        let ReleasedDial {
+            host,
+            conn_id,
+            handle,
+            closed,
+        } = released.clone();
+        let close = handle.clone();
+        let dialed = Dialed {
+            conn_id,
+            closed: Box::pin(async move { closed.recv().await.ok().flatten() }),
+            close: Box::new(move || close.close()),
+        };
+        match self.rex_hub(cx) {
+            Some(hub) => {
+                hub.update(cx, |hub, cx| hub.take_over(&host, dialed, cx));
+            }
+            None => handle.close(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The sidebar
+    // -----------------------------------------------------------------------
+
+    /// What a host's menu asks of what keeps sessions on the host (`rexHostMenuItems` of
+    /// `SessionRowMenu.tsx` and the Rex rows of `HostContextMenu.tsx`).
+    pub(crate) fn on_kept_ask(&mut self, key: &str, ask: KeptAsk, cx: &mut Context<Self>) {
+        let (Some(hub), Some(host)) = (self.rex_hub(cx), self.rex_host(key, cx)) else {
+            return;
+        };
+        match ask {
+            KeptAsk::Connect(server) => {
+                connect_in_rex(&mut self.tabs, &host, server);
+                self.tabs_changed(cx);
+            }
+            KeptAsk::NewSession(server) => {
+                self.rex_request(RexRequest::NewSession { host, server }, cx)
+            }
+            // Connects, which asks what the login needs, and reads what the host keeps
+            // running.
+            KeptAsk::Look => {
+                let added = hub.update(cx, |hub, cx| hub.add_rex_host(&host, cx));
+                cx.spawn(async move |this, cx| {
+                    if let Some(RexHostAdded::NotAdded {
+                        problem: Some(problem),
+                    }) = added.wait().await
+                    {
+                        let _ =
+                            this.update(cx, |this, cx| this.show_toast(Status::Info, problem, cx));
+                    }
+                })
+                .detach();
+            }
+            KeptAsk::StopConnecting => hub.update(cx, |hub, _| hub.cancel_rex_connect(key)),
+            KeptAsk::Read => {
+                hub.update(cx, |hub, cx| hub.connect_rex_host(&host, cx));
+            }
+            KeptAsk::Refresh => {
+                hub.update(cx, |hub, cx| hub.refresh_rex(&host, true, cx));
+            }
+            KeptAsk::Monitor(enabled) => {
+                hub.update(cx, |hub, cx| hub.set_rex_monitoring(&host, enabled, cx))
+            }
+            KeptAsk::Hide(hidden) => hub.update(cx, |hub, cx| {
+                hub.set_hidden(key, hidden, cx);
+                if hidden {
+                    hub.stop_keeping_rex(key, cx);
+                }
+            }),
+        }
+    }
+
+    /// A click on a session a server keeps, or on one terminal of it: attach to it, or go to
+    /// the tabs that show it (`openListedRexSession`).
+    pub(crate) fn open_kept_session(
+        &mut self,
+        host_key: &str,
+        session: &RexSession,
+        terminal: Option<&RexTerminalInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(hub), Some(host)) = (self.rex_hub(cx), self.rex_host(host_key, cx)) else {
+            return;
+        };
+        hub.update(cx, |hub, cx| {
+            hub.open_listed_rex_session(&host, session, terminal, cx)
+        });
+    }
+
+    /// "Move up" and "Move down" of a kept session's row.
+    pub(crate) fn place_kept_session(
+        &mut self,
+        host_key: &str,
+        session: &str,
+        target: &str,
+        edge: Edge,
+        cx: &mut Context<Self>,
+    ) {
+        let edge = match edge {
+            Edge::Before => PlaceEdge::Before,
+            Edge::After => PlaceEdge::After,
+        };
+        if let Some(hub) = self.rex_hub(cx) {
+            hub.update(cx, |hub, cx| {
+                hub.place_session(host_key, session, target, edge, cx)
+            });
+        }
+    }
+
+    /// The sessions beneath a host's row were folded away, or shown again.
+    pub(crate) fn fold_kept_sessions(&mut self, key: &str, folded: bool, cx: &mut Context<Self>) {
+        if let Some(hub) = self.rex_hub(cx) {
+            hub.update(cx, |hub, cx| hub.set_collapsed(key, folded, cx));
+        }
+    }
+}

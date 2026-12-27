@@ -541,6 +541,7 @@ impl AppShell {
             self.workspace_name = "Workspace 1".into();
         }
         self.publish_layout(cx);
+        self.sync_rex_tabs(cx);
         cx.notify();
     }
 
@@ -596,6 +597,7 @@ impl Render for AppShell {
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
+        self.sync_rex(window, cx);
         self.sync_program_status();
         self.feed_sidebar(window, cx);
         let theme = *cx.theme();
