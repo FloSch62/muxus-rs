@@ -65,7 +65,9 @@ use muxus_term_view::{
 use muxus_ui::gpui_kit::{AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window};
 use muxus_ui::theme::{ActiveTheme, Status};
 
+use crate::ui::rex::connects_unattended;
 use crate::ui::shell::{AppShell, ShellMenu};
+use muxus_app::features::rex::replies::{is_graphics_reply, mutes_replies};
 
 #[path = "terminal_typing.rs"]
 mod typing;
@@ -455,6 +457,8 @@ impl AppShell {
                 }
             });
         }
+        // The servers that answer for the colors hear of the new ones.
+        self.send_rex_colors(cx);
     }
 
     /// Automatic reconnecting was turned off while a tab waits for its next attempt: the wait
@@ -600,7 +604,13 @@ impl AppShell {
         let settings = self.terminal_settings(&info.id, &info.profile, dark);
         let (channels, ends) = TransportChannels::pair(256);
         let view = new_terminal_view(channels, settings, window, cx);
-        view.update(cx, |view, _| view.set_app_pastes(true));
+        // A terminal a server keeps leaves what programs ask of it unanswered: the server
+        // has answered already.
+        let muted = mutes_replies(Some(&info.profile));
+        view.update(cx, |view, _| {
+            view.set_app_pastes(true);
+            view.set_replies_muted(muted);
+        });
         let replayed = carry.is_some();
         if let Some((buffer, zoom_steps)) = carry {
             view.update(cx, |view, cx| {
@@ -908,6 +918,7 @@ impl AppShell {
             && tab.reconnect_mode.is_none())
         .then(|| tab.terminal_cwd.clone())
         .flatten();
+        let muted = mutes_replies(tab.profile.as_ref());
         let carried_logging = terminal.carried_logging.take();
         terminal.logging = carried_logging.clone();
         // A tab moved from another window takes over the live session there.
@@ -927,7 +938,8 @@ impl AppShell {
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
                     logging: carried_logging,
-                    unattended: None,
+                    // A connect the window makes by itself asks the person nothing.
+                    unattended: connects_unattended(&tab).then_some(true),
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
                 connect
@@ -1043,6 +1055,12 @@ impl AppShell {
         let inputs = cx.background_spawn(async move {
             while let Ok(message) = input.recv().await {
                 let input = match message {
+                    // The answer to a picture a program sent: the server gave it already.
+                    TransportInput::Data(data)
+                        if muted && std::str::from_utf8(&data).is_ok_and(is_graphics_reply) =>
+                    {
+                        continue;
+                    }
                     TransportInput::Data(data) => {
                         let held = {
                             let mut gate = input_gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -1277,11 +1295,37 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
-            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
-            TerminalServerMessage::KeptSession { .. }
-            | TerminalServerMessage::TerminalSize { .. }
-            | TerminalServerMessage::TerminalCwd { .. }
-            | TerminalServerMessage::RexOpen { .. } => false,
+            // The server said so itself: the tab and the lists follow now, not at the next
+            // look.
+            TerminalServerMessage::KeptSession { name } => {
+                self.rex_tab_news(tab_id, name.as_deref(), cx);
+                false
+            }
+            // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.
+            TerminalServerMessage::TerminalCwd { cwd } => {
+                let follows = cwd.starts_with('/')
+                    && self
+                        .tabs
+                        .tab(tab_id)
+                        .is_some_and(|tab| tab.terminal_cwd.as_deref() != Some(cwd.as_str()));
+                if follows {
+                    self.tabs.update(
+                        tab_id,
+                        TabPatch {
+                            terminal_cwd: Some(Some(cwd)),
+                            ..Default::default()
+                        },
+                    );
+                }
+                follows
+            }
+            // The size its server gives the terminal (`applyServerSize`): the view draws at
+            // the size of its pane and cannot be held to another yet.
+            TerminalServerMessage::TerminalSize { .. } => false,
+            TerminalServerMessage::RexOpen { id, url } => {
+                self.rex_open_asked(tab_id, &id, &url, cx);
+                false
+            }
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals
@@ -1385,6 +1429,7 @@ impl AppShell {
                 sftp_available,
                 system_open_ssh,
                 summary,
+                kept,
                 ..
             } => {
                 self.tabs.update(
@@ -1394,7 +1439,15 @@ impl AppShell {
                         ..Default::default()
                     },
                 );
-                self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx)
+                let changed =
+                    self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx);
+                match kept {
+                    Some(kept) => {
+                        self.rex_tab_ready(tab_id, &kept, cx);
+                        true
+                    }
+                    None => changed,
+                }
             }
             TerminalServerMessage::LoginSequence {
                 state,

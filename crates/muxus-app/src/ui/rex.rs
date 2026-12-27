@@ -26,10 +26,12 @@ use muxus_app::features::rex::hosts::{
 use muxus_app::features::rex::hub::{
     DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
 };
-use muxus_app::features::rex::open::{LinkForward, RexOpenQuestion};
+use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
 use muxus_app::features::rex::section::RexRequest;
 use muxus_app::features::rex::sessions::{KeptAction, KeptReading, RexHostAdded};
-use muxus_app::features::rex::tabs::{NewTerminals, connect_in_rex};
+use muxus_app::features::rex::tabs::{
+    NewTerminals, connect_in_rex, rex_tab_attached, shows_rex_terminal,
+};
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
 use muxus_app::hosts::ManagedHost;
@@ -40,10 +42,17 @@ use muxus_app::state::session_actions::{
     connect_managed_host_as, connect_target_as, open_local_terminal,
 };
 use muxus_app::state::tab_state::Edge;
+use muxus_app::state::tab_titles::tab_title;
+use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_core::protocol::{
+    KeptAttachment, TerminalClientMessage, TerminalColors, TerminalPaletteColor,
+};
 use muxus_core::rex::{KeptActionResponse, RexSession, RexTerminalInfo};
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{ApiResult, Backend};
 use muxus_store::prefs::state::NewTerminalKind;
+use muxus_term::palette::TerminalTheme;
+use muxus_term::terminal_colors::theme_colors;
 use muxus_ui::gpui_kit::{
     App, AppContext, Context, Entity, EntityId, Global, Subscription, Window,
 };
@@ -87,6 +96,8 @@ struct Slot {
     /// The questions to show, in the order they were asked, and the one on screen.
     waiting: VecDeque<Question>,
     asking: Option<Question>,
+    /// The colors the server of each attached kept tab was last told.
+    colors: HashMap<String, TerminalColors>,
     _subscriptions: Vec<Subscription>,
     _follow: muxus_ui::gpui_kit::Task<()>,
 }
@@ -177,6 +188,37 @@ impl NewTerminalRule {
     }
 }
 
+/// A theme as its colors are told to a server that answers for the terminal
+/// (`{ op: 'colors', ...themeColors(theme) }`).
+fn terminal_colors(theme: &TerminalTheme) -> TerminalColors {
+    let colors = theme_colors(theme, &[]);
+    TerminalColors {
+        foreground: colors.foreground,
+        background: colors.background,
+        cursor: colors.cursor,
+        palette: Some(
+            colors
+                .palette
+                .into_iter()
+                .map(|entry| TerminalPaletteColor {
+                    index: u16::from(entry.index),
+                    color: entry.color,
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// Whether the window makes a connect by itself, so that it asks the person nothing: a tab
+/// restored at startup, or an automatic reconnect (`unattended` of `terminal-session.ts`).
+pub(crate) fn connects_unattended(tab: &TerminalTab) -> bool {
+    if tab.reconnect_request == 0 {
+        tab.restored
+    } else {
+        tab.reconnect_unattended
+    }
+}
+
 fn kept_link(link: &RexLink) -> KeptLink {
     KeptLink {
         state: match link.state {
@@ -250,6 +292,7 @@ impl AppShell {
                 dialed: HashMap::new(),
                 waiting: VecDeque::new(),
                 asking: None,
+                colors: HashMap::new(),
                 _subscriptions: subscriptions,
                 _follow: follow,
             },
@@ -730,6 +773,100 @@ impl AppShell {
                 hub.update(cx, |hub, cx| hub.take_over(&host, dialed, cx));
             }
             None => handle.close(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The terminals of kept tabs
+    // -----------------------------------------------------------------------
+
+    /// A tab attached to a terminal a server keeps (`ready.kept`): reconnecting or restoring
+    /// the tab returns to this very terminal, and its server, which answers programs that
+    /// ask for the colors, is told this window's.
+    pub(crate) fn rex_tab_ready(
+        &mut self,
+        tab_id: &str,
+        kept: &KeptAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        rex_tab_attached(
+            &mut self.tabs,
+            tab_id,
+            &kept.session,
+            &kept.block,
+            kept.name.as_deref(),
+        );
+        let id = cx.entity_id();
+        if let Some(slot) = slot_mut(cx, id) {
+            slot.colors.remove(tab_id);
+        }
+        self.send_rex_colors(cx);
+    }
+
+    /// The server of a tab's terminal said what the terminal is called now
+    /// (`kept-session`).
+    pub(crate) fn rex_tab_news(
+        &mut self,
+        tab_id: &str,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(hub) = self.rex_hub(cx) {
+            hub.update(cx, |hub, cx| hub.rex_tab_news(tab_id, name, cx));
+        }
+    }
+
+    /// A program in a kept terminal asked for a link to be opened here (`rex-open`).
+    pub(crate) fn rex_open_asked(
+        &mut self,
+        tab_id: &str,
+        id: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(hub), Some(tab)) = (self.rex_hub(cx), self.tabs.tab(tab_id)) else {
+            return;
+        };
+        let remote = matches!(tab.profile, Some(SessionProfile::Ssh(_)));
+        let context = RexOpenContext {
+            tab_id: tab_id.to_owned(),
+            title: tab_title(tab).to_owned(),
+            remote,
+            conn_id: tab.conn_id.clone().filter(|_| remote),
+        };
+        hub.update(cx, |hub, cx| hub.rex_open(id, url, context, cx));
+    }
+
+    /// Tell the servers of the attached kept tabs the colors of their terminals, where they
+    /// were not told these yet: at attach, and when the theme or a color setting changes.
+    pub(crate) fn send_rex_colors(&mut self, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        if slot(cx, id).is_none() {
+            return;
+        }
+        let attached: Vec<String> = self
+            .tabs
+            .tabs
+            .iter()
+            .filter(|tab| tab.status == TabStatus::Connected && shows_rex_terminal(tab))
+            .map(|tab| tab.id.clone())
+            .collect();
+        for tab_id in attached {
+            let Some(view) = self.terminal_of(&tab_id) else {
+                continue;
+            };
+            let colors = terminal_colors(&view.read(cx).settings().theme);
+            if slot(cx, id).is_some_and(|slot| slot.colors.get(&tab_id) == Some(&colors)) {
+                continue;
+            }
+            let sent = self.send_to_session(
+                &tab_id,
+                LinkInput::Message(Box::new(TerminalClientMessage::Colors(colors.clone()))),
+                cx,
+            );
+            if sent && let Some(slot) = slot_mut(cx, id) {
+                slot.colors.insert(tab_id, colors);
+            }
         }
     }
 
