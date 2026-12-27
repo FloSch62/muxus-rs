@@ -14,6 +14,60 @@ pub const PICTURE_SQUARES_DARK: (&str, &str) = ("#2b2f36", "#23262c");
 /// How wide one square is.
 pub const PICTURE_SQUARE: f32 = 8.;
 
+/// Chromium's PDF reader, which the client leaves a PDF to (`PdfViewer` of
+/// `FilePreview.tsx`): its own colors, the same in a light window and in a dark one.
+pub mod pdf_reader {
+    /// The toolbar, its text and its icons.
+    pub const TOOLBAR: &str = "#3c3c3c";
+    pub const TEXT: &str = "#ffffff";
+    pub const ICON: &str = "#f1f1f1";
+    /// An icon that does nothing now.
+    pub const DISABLED: f32 = 0.38;
+    /// Behind a button under the pointer, and behind the one whose menu is open.
+    pub const HOVER: (&str, f32) = ("#ffffff", 0.08);
+    pub const PRESSED: (&str, f32) = ("#ffffff", 0.24);
+    /// The page number and the zoom, and what is selected in a field.
+    pub const FIELD: (&str, f32) = ("#000000", 0.5);
+    pub const SELECTED: &str = "#2a5ec8";
+    pub const SELECTED_TEXT: &str = "#ffffff";
+    pub const SEPARATOR: (&str, f32) = ("#ffffff", 0.3);
+    /// Behind the pages and the thumbnails, and the line between them.
+    pub const ROOM: &str = "#28292a";
+    /// What is behind the pages (the plugin's own background).
+    pub const PAGES: &str = "#282828";
+    pub const BORDER: &str = "#5e5e5e";
+    pub const PAPER: &str = "#ffffff";
+    /// Around the thumbnail of the page in view.
+    pub const CURRENT: &str = "#8ab4f8";
+    /// The menu behind the three dots.
+    pub const MENU: &str = "#202124";
+    pub const MENU_TEXT: &str = "#e8eaed";
+    pub const MENU_POINTED: &str = "#5f6368";
+    pub const MENU_LINE: (&str, f32) = ("#ffffff", 0.1);
+    pub const MENU_SHADOWS: [(&str, f32); 2] = [("#000000", 0.3), ("#000000", 0.15)];
+    /// A dialog of the reader (what the document says of itself, its password, that it
+    /// could not be read), light whatever the window: its paper over the darkened reader,
+    /// its title, its text, the lines of its table and its two shadows.
+    pub const BACKDROP: (&str, f32) = ("#000000", 0.6);
+    pub const DIALOG: &str = "#ffffff";
+    pub const DIALOG_TITLE: &str = "#1f1f1f";
+    pub const DIALOG_TEXT: &str = "#444746";
+    pub const DIALOG_LINE: &str = "#dadce0";
+    pub const DIALOG_SHADOWS: [(&str, f32); 2] = [("#000000", 0.12), ("#000000", 0.24)];
+    /// The dialog's button, and the same under the pointer (a veil of `#fdfcfb` at 8%).
+    pub const ACTION: &str = "#0b57d0";
+    pub const ACTION_TEXT: &str = "#ffffff";
+    pub const ACTION_POINTED: &str = "#1e64d3";
+    /// Where the password is typed, the same under the pointer, and a password that was
+    /// turned down.
+    pub const ENTRY: &str = "#e1e3e1";
+    pub const ENTRY_POINTED: &str = "#d1d3d1";
+    pub const WRONG: &str = "#b3261e";
+    /// Chromium's own scrollbars.
+    pub const SCROLL_TRACK: &str = "#fcfcfc";
+    pub const SCROLL_THUMB: &str = "#8b8b8b";
+}
+
 impl FileIconKind {
     /// Badge color, glyph or label (`FILE_VISUALS`).
     pub fn visual(self) -> FileVisual {

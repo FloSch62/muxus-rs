@@ -16,7 +16,8 @@
 //! More of the file browser: `sides` (two sides filling the window, `sftp-sides.png`: web-02
 //! beside web-01) and `local` (this computer's files, in the sidebar).
 //! `MUXUS_SCENE=preview` shows a file as itself or the page that stands in for it, by
-//! `MUXUS_PREVIEW=picture|font|pdf|binary`.
+//! `MUXUS_PREVIEW=picture|font|pdf|binary`, or the file `MUXUS_PREVIEW_FILE` names;
+//! `MUXUS_PDF` works the reader of a PDF (see there).
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
 //! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the
@@ -129,7 +130,12 @@ fn seed_remote(root: &Path) -> PathBuf {
         )
         .unwrap();
         std::fs::write(home.join("backup.tar.gz"), [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
-        std::fs::write(home.join("manual.pdf"), b"%PDF-1.7\n").unwrap();
+        std::fs::write(home.join("manual.pdf"), manual_pdf()).unwrap();
+        // Any other file to show as itself (`MUXUS_PREVIEW_FILE`).
+        if let Ok(file) = std::env::var("MUXUS_PREVIEW_FILE") {
+            let file = Path::new(&file);
+            std::fs::copy(file, home.join(file.file_name().unwrap())).unwrap();
+        }
     }
     let when = Local
         .with_ymd_and_hms(2026, 7, 25, 20, 17, 0)
@@ -413,6 +419,75 @@ impl Render for Scene {
 }
 
 /// The window's root: a placed scene, or the SFTP window itself.
+/// A manual of three A4 pages, written out by hand: a heading, lines of text and three
+/// shapes on each.
+fn manual_pdf() -> Vec<u8> {
+    const PAGES: usize = 3;
+    let mut objects: Vec<String> = Vec::new();
+    let kids: Vec<String> = (0..PAGES)
+        .map(|page| format!("{} 0 R", 5 + 2 * page))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
+        kids.join(" ")
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>".into());
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into());
+    for page in 0..PAGES {
+        let mut content = format!(
+            "BT /F1 24 Tf 57 760 Td (Operations manual) Tj ET\n\
+             BT /F1 18 Tf 57 720 Td (Chapter {}) Tj ET\n",
+            page + 1
+        );
+        let line = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over.";
+        for row in 0..8 {
+            content.push_str(&format!(
+                "BT /F2 12 Tf 57 {} Td ({line}) Tj ET\n",
+                690 - 14 * row
+            ));
+        }
+        content.push_str(
+            "0.24 0.35 1 rg 57 470 100 100 re f\n\
+             0.9 0.22 0.21 rg 177 520 m 177 547.6 199.4 570 227 570 c 254.6 570 277 547.6 277 520 c \
+             277 492.4 254.6 470 227 470 c 199.4 470 177 492.4 177 520 c f\n\
+             0.26 0.63 0.28 rg 297 470 m 397 470 l 347 570 l f\n",
+        );
+        content.push_str(&format!(
+            "0.3 g BT /F2 12 Tf 57 400 Td (Page {} of {PAGES}) Tj ET",
+            page + 1
+        ));
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+             /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {} 0 R >>",
+            6 + 2 * page
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    let mut file = String::from("%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let xref = file.len();
+    file.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for offset in offsets {
+        file.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    file.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    file.into_bytes()
+}
+
 enum Wrapper {
     Scene(Entity<Scene>),
     Window(Entity<SftpWindow>),
@@ -498,7 +573,12 @@ pub fn main() {
                     // `MUXUS_PREVIEW`: `picture`, `font`, `pdf`, or `binary` (a file the editor
                     // turned down).
                     let shown = std::env::var("MUXUS_PREVIEW").unwrap_or_default();
+                    let own = std::env::var("MUXUS_PREVIEW_FILE").ok().and_then(|file| {
+                        let name = Path::new(&file).file_name()?.to_str()?.to_string();
+                        Some(&*name.leak())
+                    });
                     let (name, refused) = match shown.as_str() {
+                        _ if own.is_some() => (own.unwrap_or_default(), None),
                         "font" => ("JetBrainsMono-BoldItalic.ttf", None),
                         "pdf" => ("manual.pdf", None),
                         "binary" => (
@@ -522,6 +602,52 @@ pub fn main() {
                         },
                     };
                     let page = cx.new(|cx| FilePreviewPage::new(request, cx));
+                    // `MUXUS_PDF`: what is done in the reader once it is there, in order:
+                    // `menu`, `fit`, `sidebar`, `two`, `rotate`, `zoom-in`, `zoom-out`,
+                    // `page:<number>`, `properties`, `password:<typed>`, `submit`.
+                    if let Ok(steps) = std::env::var("MUXUS_PDF") {
+                        let page = page.clone();
+                        cx.spawn(async move |cx| {
+                            let reader = loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(100))
+                                    .await;
+                                let reader = cx.update(|cx| page.read(cx).reader());
+                                if let Some(reader) = reader {
+                                    break reader;
+                                }
+                            };
+                            for step in steps.split(',') {
+                                // Each step sees the room the one before it left.
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(400))
+                                    .await;
+                                reader.update(cx, |reader, cx| match step {
+                                    "menu" => reader.toggle_menu(cx),
+                                    "fit" => reader.toggle_fit(cx),
+                                    "sidebar" => reader.toggle_sidebar(cx),
+                                    "two" => reader.toggle_two_pages(cx),
+                                    "rotate" => reader.rotate(cx),
+                                    "zoom-in" => reader.zoom_in(cx),
+                                    "zoom-out" => reader.zoom_out(cx),
+                                    "properties" => reader.show_properties(true, cx),
+                                    "submit" => reader.submit_password(cx),
+                                    _ if step.starts_with("password:") => {
+                                        reader.type_password(&step["password:".len()..], cx);
+                                    }
+                                    _ => {
+                                        let number = step
+                                            .strip_prefix("page:")
+                                            .and_then(|number| number.parse::<usize>().ok());
+                                        if let Some(number) = number {
+                                            reader.go_to_page(number.saturating_sub(1), cx);
+                                        }
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     return cx.new(|_| Wrapper::Preview(page));
                 }
                 let filled = scene == "sides";

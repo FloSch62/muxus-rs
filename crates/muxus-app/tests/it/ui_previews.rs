@@ -10,6 +10,7 @@ use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
 };
 use muxus_app::features::sftp::file_preview::{EditorRefusal, FileFallbackReason};
+use muxus_app::features::sftp::pdf_view::{PdfStage, PdfViewEvent};
 use muxus_app::features::sftp::preview_page::{FilePreviewPage, PreviewState};
 use muxus_app::features::sftp::preview_tab::open_preview;
 use muxus_ui::gpui_kit::{
@@ -38,6 +39,12 @@ fn seed(root: &std::path::Path) {
     std::fs::write(root.join("logo.svg"), DRAWING).unwrap();
     std::fs::write(root.join("app.bin"), [0u8, 159, 146, 150, 0, 1, 2, 3]).unwrap();
     std::fs::write(root.join("notes.txt"), "keep me\n").unwrap();
+    std::fs::write(
+        root.join("manual.pdf"),
+        include_bytes!("../fixtures/previews/titled.pdf"),
+    )
+    .unwrap();
+    std::fs::write(root.join("torn.pdf"), "%PDF-1.7\nno more than this\n").unwrap();
 }
 
 fn open_files(fx: &Fixture, paths: &[&str], cx: &mut TestAppContext) -> WindowHandle<Scene> {
@@ -113,6 +120,54 @@ fn a_picture_is_a_tab_among_the_files(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(open_paths(window, cx), ["/notes.txt"]);
     cx.update(|cx| assert!(open_preview("tab-1", "/notes.txt", cx).is_none()));
+}
+
+/// A PDF is a tab with the reader in it, which opens the document itself.
+#[gpui::test]
+fn a_pdf_is_a_tab_with_its_reader(cx: &mut TestAppContext) {
+    let fx = Fixture::start(seed);
+    let _window = open_files(&fx, &["/manual.pdf"], cx);
+    let (shown, state) = page("/manual.pdf", cx);
+    assert_eq!(state, PreviewState::Document);
+    let reader = cx.update(|cx| shown.read(cx).reader()).expect("the reader");
+    wait_until(cx, Duration::from_secs(20), "the document", |cx| {
+        reader.read_with(cx, |reader, _| reader.stage()) == PdfStage::Open
+    });
+    reader.read_with(cx, |reader, _| {
+        assert_eq!(reader.title(), "Operations manual");
+        assert_eq!(reader.page_count(), 3);
+    });
+}
+
+/// A file that is no PDF has the reader say so, and **Reload** there fetches it again.
+#[gpui::test]
+fn the_readers_reload_fetches_the_file_again(cx: &mut TestAppContext) {
+    let fx = Fixture::start(seed);
+    let _window = open_files(&fx, &["/torn.pdf"], cx);
+    let (torn, state) = page("/torn.pdf", cx);
+    assert_eq!(state, PreviewState::Document);
+    let first = cx.update(|cx| torn.read(cx).reader()).expect("the reader");
+    wait_until(cx, Duration::from_secs(20), "the failure", |cx| {
+        first.read_with(cx, |reader, _| reader.stage()) == PdfStage::Failed
+    });
+    // The file is whole by now: fetched again, it opens in a reader of its own.
+    std::fs::write(
+        fx.remote.join("torn.pdf"),
+        include_bytes!("../fixtures/previews/titled.pdf"),
+    )
+    .unwrap();
+    cx.update(|cx| first.update(cx, |_, cx| cx.emit(PdfViewEvent::Reload)));
+    let mut second = None;
+    wait_until(cx, Duration::from_secs(20), "the second reader", |cx| {
+        second = cx
+            .update(|cx| torn.read(cx).reader())
+            .filter(|reader| reader.entity_id() != first.entity_id());
+        second.is_some()
+    });
+    let second = second.unwrap();
+    wait_until(cx, Duration::from_secs(20), "the document", |cx| {
+        second.read_with(cx, |reader, _| reader.stage()) == PdfStage::Open
+    });
 }
 
 /// A drawing is a picture and text at once: **Edit as text** opens its source in the editor.

@@ -45,10 +45,13 @@ use super::icons::file_type_icon_scaled;
 use super::local_open::{self, DownloadedFile, OpenWithChooser, RemoteFile};
 use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
 use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
+use super::pdf_view::{PdfView, PdfViewEvent};
 use super::services::{notify, services};
 
 /// Something the tab around the page does for it.
 pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Something the page asks of its host.
+pub type Asked = Rc<dyn Fn(&App) -> bool>;
 
 /// What the tab around the page offers.
 #[derive(Clone, Default)]
@@ -59,7 +62,7 @@ pub struct PreviewHooks {
     pub save_all: Option<Hook>,
     /// Whether another tab has an unsaved file now; where nothing says, one has as long as
     /// `save_all` is there.
-    pub unsaved: Option<Rc<dyn Fn(&App) -> bool>>,
+    pub unsaved: Option<Asked>,
     /// Ask the file's server for its text again, where the page stands in for a file the
     /// editor turned down (**Reload**).
     pub reload: Option<Hook>,
@@ -120,6 +123,8 @@ pub enum PreviewState {
     Loading,
     Picture,
     Typeface,
+    /// A PDF in its reader.
+    Document,
     Fallback(FileFallbackReason),
     Failed(String),
 }
@@ -133,6 +138,8 @@ enum Shown {
     Picture(Picture),
     /// A typeface, as its file names it.
     Typeface(Typeface),
+    /// A PDF, in the reader that draws its pages.
+    Document(Entity<PdfView>),
     /// What stands where the file cannot be shown.
     Fallback(FileFallbackReason),
     /// The file could not be fetched: trying again may show it.
@@ -173,6 +180,8 @@ pub struct FilePreviewPage {
     opening: bool,
     open_with: Option<(Entity<OpenWithDialog>, Subscription)>,
     load: Option<Task<()>>,
+    /// What a PDF's reader asks of the page.
+    reader: Option<Subscription>,
 }
 
 /// A picture as it was read off the thread that draws: its pixels, its size, and whether some
@@ -338,6 +347,7 @@ impl FilePreviewPage {
             opening: false,
             open_with: None,
             load: None,
+            reader: None,
         };
         page.load(cx);
         page
@@ -347,12 +357,15 @@ impl FilePreviewPage {
         self.conn_id.as_deref().is_some_and(is_local_side)
     }
 
-    /// The kind of preview the file gets here: pictures and fonts are drawn, the rest is
-    /// handed to the programs of this computer.
+    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn, the rest
+    /// is handed to the programs of this computer.
     fn drawn(&self) -> Option<FilePreviewKind> {
-        self.format
-            .map(|format| format.kind)
-            .filter(|kind| matches!(kind, FilePreviewKind::Image | FilePreviewKind::Font))
+        self.format.map(|format| format.kind).filter(|kind| {
+            matches!(
+                kind,
+                FilePreviewKind::Image | FilePreviewKind::Font | FilePreviewKind::Pdf
+            )
+        })
     }
 
     /// What the page shows now.
@@ -361,8 +374,17 @@ impl FilePreviewPage {
             Shown::Loading { .. } => PreviewState::Loading,
             Shown::Picture(_) => PreviewState::Picture,
             Shown::Typeface(_) => PreviewState::Typeface,
+            Shown::Document(_) => PreviewState::Document,
             Shown::Fallback(reason) => PreviewState::Fallback(*reason),
             Shown::Failed(message) => PreviewState::Failed(message.clone()),
+        }
+    }
+
+    /// The reader of a PDF, once the document is open.
+    pub fn reader(&self) -> Option<Entity<PdfView>> {
+        match &self.shown {
+            Shown::Document(reader) => Some(reader.clone()),
+            _ => None,
         }
     }
 
@@ -480,6 +502,9 @@ impl FilePreviewPage {
                     .spawn(async move { decoded_picture(&bytes) })
                     .await
                     .map(|decoded| Shown::Picture(decoded.into())),
+                // The reader opens the document itself: it may ask for a password, or
+                // say that the file is no PDF.
+                FilePreviewKind::Pdf => Some(Shown::Document(cx.new(|cx| PdfView::new(bytes, cx)))),
                 _ => {
                     let font = cx
                         .background_executor()
@@ -497,6 +522,17 @@ impl FilePreviewPage {
             };
             let _ = this.update(cx, |this, cx| {
                 this.fetched = Some(fetched);
+                // The reader's own download button saves the file as the page's does, and
+                // its "Reload" fetches the file again.
+                this.reader = match &shown {
+                    Some(Shown::Document(reader)) => {
+                        Some(cx.subscribe(reader, |this, _, event, cx| match event {
+                            PdfViewEvent::Download => this.download(cx),
+                            PdfViewEvent::Reload => this.load(cx),
+                        }))
+                    }
+                    _ => None,
+                };
                 // The bytes are not what the name promised, or nothing here can read them.
                 this.shown = shown.unwrap_or(Shown::Fallback(FileFallbackReason::PreviewFailed));
                 cx.notify();
@@ -1148,6 +1184,13 @@ impl Render for FilePreviewPage {
                 .into_any_element(),
             Shown::Picture(picture) => self.render_picture(&picture.clone(), cx),
             Shown::Typeface(face) => self.render_typeface(face.clone(), &theme),
+            Shown::Document(reader) => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(reader.clone())
+                .into_any_element(),
             Shown::Fallback(reason) => self.render_fallback(*reason, &theme, cx),
             Shown::Failed(message) => self.render_failed(message.clone(), &theme, cx),
         };
