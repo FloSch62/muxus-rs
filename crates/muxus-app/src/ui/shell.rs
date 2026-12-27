@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use muxus_app::data_source::DataSource;
 use muxus_app::features::settings::{PrefsChanged, SettingsPrefs};
@@ -12,7 +11,7 @@ use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::live_counts::{LiveStatus, live_host_counts};
 use muxus_app::sidebar_width::clamp_sidebar_width;
-use muxus_app::state::session_actions::{LaunchGuard, connect_target};
+use muxus_app::state::session_actions::LaunchGuard;
 use muxus_app::state::tabs::{TabStatus, TabsState};
 use muxus_ui::gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -447,7 +446,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         match event {
             SidebarEvent::OpenHost {
                 host,
@@ -457,23 +455,10 @@ impl AppShell {
             } => self.open_sidebar_host(host, *new_session, *repeat, *anchor, window, cx),
             SidebarEvent::OpenLocalTerminal => self.open_local(None, cx),
             SidebarEvent::OpenLocalShell(profile) => {
-                muxus_app::features::launcher::sessions::open_local_shell_profile(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    profile,
-                    None,
-                    now,
-                );
+                self.open_shell_profile(profile, None, false, cx);
             }
             SidebarEvent::QuickConnect(target) => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    target,
-                    target,
-                    None,
-                    now,
-                );
+                self.connect_to_target(target, target, None, cx);
             }
             SidebarEvent::AddHost { prefill } => self.add_host(prefill.clone(), window, cx),
             SidebarEvent::Copied(text) => {
@@ -546,6 +531,7 @@ impl AppShell {
             self.workspace_name = "Workspace 1".into();
         }
         self.publish_layout(cx);
+        self.sync_rex_tabs(cx);
         cx.notify();
     }
 
@@ -604,6 +590,7 @@ impl Render for AppShell {
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
+        self.sync_rex(window, cx);
         self.sync_program_status();
         self.feed_sidebar(window, cx);
         let theme = *cx.theme();

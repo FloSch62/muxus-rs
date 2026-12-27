@@ -41,6 +41,12 @@ pub struct HostsDragPreview {
     text: SharedString,
 }
 
+impl HostsDragPreview {
+    pub(super) fn new(text: impl Into<SharedString>) -> Self {
+        Self { text: text.into() }
+    }
+}
+
 impl Render for HostsDragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();

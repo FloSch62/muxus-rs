@@ -28,6 +28,7 @@ mod management;
 mod management_device;
 mod notices;
 mod remote_desktop;
+mod rex;
 mod settings;
 mod sftp;
 mod source_control;
@@ -56,6 +57,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("management_device", management_device::main),
     ("notices", notices::main),
     ("remote_desktop", remote_desktop::main),
+    ("rex", rex::main),
     ("settings", settings::main),
     ("sftp", sftp::main),
     ("source_control", source_control::main),

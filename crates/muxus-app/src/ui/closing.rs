@@ -7,6 +7,7 @@ use std::rc::Rc;
 use muxus_app::features::sftp::editor::registry::{
     ClosingContext, HostQuestions, confirm_discard_remote_editors,
 };
+use muxus_app::state::pane_actions::is_kept_tab;
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::TabStatus;
 use muxus_app::state::workspace_layout::PaneNode;
@@ -23,7 +24,10 @@ impl AppShell {
             .tabs
             .tabs
             .iter()
-            .filter(|tab| targets.contains(&tab.id) && tab.status == TabStatus::Connected)
+            // A Rex or tmux tab only detaches: its terminal keeps running on the server.
+            .filter(|tab| {
+                targets.contains(&tab.id) && tab.status == TabStatus::Connected && !is_kept_tab(tab)
+            })
             .map(|tab| tab.title.as_str())
             .collect();
         if live.is_empty() || !self.prefs.confirm_close_connected {

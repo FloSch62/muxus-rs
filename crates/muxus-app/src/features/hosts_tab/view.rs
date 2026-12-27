@@ -29,9 +29,11 @@ use muxus_ui::widgets::button::{ButtonColor, ButtonTint};
 use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField, bounds_probe, scrollbar};
 use muxus_ui::zoom::unzoom;
 
+use super::card::RunItem;
 use super::controls::{
     HeadingLook, drop_here, empty_folder_add, heading, kind_filter, layout_toggle,
 };
+use super::kept::{KeptTab, UnsavedAsk};
 use super::layout::{
     EmptyFolder, HostItem, ListLayout, ListShape, PlacedSection, Rect, SectionItems,
     TABLE_ROW_HEIGHT, is_near, lay_out, scroll_to_show,
@@ -44,6 +46,7 @@ use super::model::{
     tab_stop,
 };
 use crate::features::environments::model::{EnvironmentCount, LOCAL_ENVIRONMENT_KEY};
+use crate::features::rex::host_mark::HostMarkAsk;
 use crate::hosts::managed::{ManagedHost, group_listed_hosts, in_list_order};
 use crate::hosts::sections::{
     HostSection, SectionDropPlan, SectionDropTarget, SectionKind, host_sections,
@@ -70,6 +73,7 @@ use crate::sidebar::open_host::{ListPosition, OpenGesture};
 use crate::sidebar::row_clicks::HostActivation;
 use crate::sidebar::session_row_status::TabReports;
 use crate::sidebar::tree_dnd::DragSource;
+use crate::state::tab_state::Edge;
 
 /// The list's padding at its sides and beneath it (`px: 2.5, pb: 2.5`).
 pub(super) const LIST_PAD: f32 = 20.;
@@ -215,6 +219,26 @@ pub enum HostsTabEvent {
     DragEnded,
     /// The mark of what a host runs was clicked: show the containers and VMs of that host.
     Environments(String),
+    /// The mark of the servers that keep a host's sessions was clicked: stop connecting,
+    /// start its Rex server, or connect for its sessions. `key` is the key of its record.
+    KeptMark {
+        key: String,
+        ask: HostMarkAsk,
+    },
+    /// What a host with kept sessions that is no saved host asks; `key` is the key of its
+    /// record.
+    UnsavedHost {
+        key: String,
+        ask: UnsavedAsk,
+    },
+    /// A session was dragged to another place among the sessions of its host
+    /// (`placeSession`): before or after `target`.
+    PlaceSession {
+        host: String,
+        session: String,
+        target: String,
+        edge: Edge,
+    },
 }
 
 /// The hosts tab.
@@ -248,7 +272,7 @@ pub struct HostsTab {
     search: Entity<InputState>,
     search_anchor: AnchorBounds,
     pub(super) query: String,
-    kind: Option<HostKind>,
+    pub(super) kind: Option<HostKind>,
     pub(super) selection: HostSelection,
     pub(super) focused_key: Option<String>,
     folds: SessionFolds,
@@ -278,6 +302,9 @@ pub struct HostsTab {
     pub(super) layout: ListLayout,
     /// The width and the drag the layout was worked out for; none once it is stale.
     laid_out: Option<(f32, bool)>,
+    /// What is kept for the hosts that keep sessions: a session in the air, and the clock
+    /// of what their lines say.
+    pub(super) kept: KeptTab,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -343,6 +370,7 @@ impl HostsTab {
             },
             layout: ListLayout::default(),
             laid_out: None,
+            kept: KeptTab::default(),
             _subscriptions: vec![subscription],
         };
         tab.rebuild();
@@ -416,6 +444,7 @@ impl HostsTab {
             self.folds.folded_hosts = feed.folded.clone();
             self.feed = feed;
             self.rebuild();
+            self.tick_ages(cx);
             cx.notify();
         }
     }
@@ -598,7 +627,7 @@ impl HostsTab {
     }
 
     /// Work out everything the list shows from what the window handed over.
-    fn rebuild(&mut self) {
+    pub(super) fn rebuild(&mut self) {
         let ssh = &self.catalog.ssh;
         let profiles = &self.catalog.profiles;
         let needle = self.needle();
@@ -739,6 +768,15 @@ impl HostsTab {
                 .chain(rendered.iter().filter(|shown| !shown.section.headless))
                 .map(items)
                 .collect(),
+            unsaved: self
+                .unsaved_keys()
+                .into_iter()
+                .map(|key| HostItem {
+                    key: key.clone(),
+                    rows: rows_of(key),
+                })
+                .collect(),
+            unsaved_heading: self.arranged(),
             sorted: self
                 .sorted
                 .iter()
@@ -861,6 +899,8 @@ impl HostsTab {
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.host_by_key.get(key).cloned() else {
+            // What is listed like a host without being a saved one has a menu of its own.
+            self.run_item_menu(key, position, cx);
             return;
         };
         let selected = self.selected_hosts();
@@ -1343,12 +1383,11 @@ impl HostsTab {
     /// What the list says where it has no host to show (`EmptyState`).
     fn empty_state(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = theme.palette;
-        // The hosts with kept sessions that are no saved host are another package's.
         let empty = empty_list(
             self.all_hosts.len(),
             self.ordered.len(),
             self.local_shown(),
-            0,
+            self.unsaved_keys().len(),
             &self.query,
         )?;
         let mut state = div()
@@ -1479,6 +1518,7 @@ impl HostsTab {
 impl Render for HostsTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle_drag(cx);
+        self.settle_session_drag(cx);
         let theme = *cx.theme();
         let p = theme.palette;
         let cards = self.cards();
@@ -1501,11 +1541,15 @@ impl Render for HostsTab {
         let mut items: Vec<AnyElement> = Vec::new();
         if measured {
             if let Some(rect) = self.layout.local {
+                let local = RunItem::local();
                 items.push(if cards {
-                    self.local_card(rect, &theme, window, cx)
+                    self.run_card(&local, rect, &theme, window, cx)
                 } else {
-                    self.local_row(rect, &theme, window, cx)
+                    self.run_row(&local, rect, &theme, window, cx)
                 });
+            }
+            if let Some(placed) = &self.layout.unsaved {
+                self.unsaved_group(placed, &near, &theme, window, cx, &mut items);
             }
             for placed in &self.layout.sections {
                 self.section(

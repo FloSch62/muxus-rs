@@ -233,6 +233,11 @@ pub struct ListShape {
     pub local_rows: Option<usize>,
     /// The sections drawn: the hosts in no folder first, then every folder.
     pub sections: Vec<SectionItems>,
+    /// The hosts with kept sessions that are no saved host: after the hosts in no folder,
+    /// ahead of the folders.
+    pub unsaved: Vec<HostItem>,
+    /// They stand under a heading, as the folders do where the list follows them.
+    pub unsaved_heading: bool,
     /// The rows of a table that a column sorts, which has no sections.
     pub sorted: Vec<HostItem>,
     /// Hosts are in the air and could be dropped here: an empty folder says "Drop here".
@@ -279,6 +284,9 @@ pub struct ListLayout {
     /// This computer's card or row.
     pub local: Option<Rect>,
     pub sections: Vec<PlacedSection>,
+    /// The hosts with kept sessions that are no saved host, where there are any. No host
+    /// is dropped among them and the arrow keys pass them by.
+    pub unsaved: Option<PlacedSection>,
     pub sorted: Vec<PlacedHost>,
     /// How wide a card's track is, before the card was put on whole pixels (`card_slot`).
     pub card_track: f32,
@@ -290,6 +298,48 @@ pub fn lay_out(shape: &ListShape) -> ListLayout {
     } else {
         lay_out_table(shape)
     }
+}
+
+/// The key of the box of the hosts that are no saved host.
+pub const UNSAVED_SECTION: &str = "unsaved-kept-hosts";
+
+/// The cards of one section in lines of `columns`, from `y` down.
+fn card_lines(hosts: &[HostItem], width: f32, columns: usize, y: &mut f32) -> Vec<PlacedHost> {
+    let (_, card) = card_slot(width, columns, 0);
+    let mut placed = Vec::with_capacity(hosts.len());
+    for (index, line) in hosts.chunks(columns).enumerate() {
+        if index > 0 {
+            *y += CARD_GAP;
+        }
+        let mut tallest: f32 = 0.;
+        for (column, host) in line.iter().enumerate() {
+            // A card that lists nothing stays as tall as its line beside a taller one.
+            let height = HOST_CARD_HEIGHT + card_rows_height(host.rows);
+            tallest = tallest.max(height);
+            placed.push(PlacedHost {
+                key: host.key.clone(),
+                rect: Rect {
+                    left: card_slot(width, columns, column).0,
+                    top: *y,
+                    width: card,
+                    height,
+                },
+                rows: host.rows,
+            });
+        }
+        *y += tallest;
+    }
+    placed
+}
+
+/// Where the hosts that are no saved host go among the sections: after the hosts in no
+/// folder, which follow this computer directly.
+fn unsaved_at(shape: &ListShape) -> usize {
+    shape
+        .sections
+        .iter()
+        .position(|section| !section.headless)
+        .unwrap_or(shape.sections.len())
 }
 
 fn lay_out_cards(shape: &ListShape) -> ListLayout {
@@ -309,7 +359,39 @@ fn lay_out_cards(shape: &ListShape) -> ListLayout {
         rect
     });
     let mut sections = Vec::with_capacity(shape.sections.len());
-    for section in &shape.sections {
+    let mut unsaved = None;
+    let unsaved_at = unsaved_at(shape);
+    let mut place_unsaved = |y: &mut f32| {
+        if shape.unsaved.is_empty() {
+            return;
+        }
+        let top = *y;
+        *y += SECTION_TOP;
+        let heading = shape.unsaved_heading.then(|| {
+            let rect = Rect {
+                left: 0.,
+                top: *y,
+                width,
+                height: HEADING_HEIGHT,
+            };
+            *y += HEADING_HEIGHT + HEADING_GAP;
+            rect
+        });
+        let hosts = card_lines(&shape.unsaved, width, columns, y);
+        *y += SECTION_BOTTOM;
+        unsaved = Some(PlacedSection {
+            key: UNSAVED_SECTION.into(),
+            top,
+            bottom: *y,
+            heading,
+            hosts,
+            empty: None,
+        });
+    };
+    for (index, section) in shape.sections.iter().enumerate() {
+        if index == unsaved_at {
+            place_unsaved(&mut y);
+        }
         let top = y;
         y += SECTION_TOP;
         let heading = (!section.headless).then(|| {
@@ -322,29 +404,7 @@ fn lay_out_cards(shape: &ListShape) -> ListLayout {
             y += HEADING_HEIGHT + HEADING_GAP;
             rect
         });
-        let mut hosts = Vec::with_capacity(section.hosts.len());
-        for (index, line) in section.hosts.chunks(columns).enumerate() {
-            if index > 0 {
-                y += CARD_GAP;
-            }
-            let mut tallest: f32 = 0.;
-            for (column, host) in line.iter().enumerate() {
-                // A card that lists nothing stays as tall as its line beside a taller one.
-                let height = HOST_CARD_HEIGHT + card_rows_height(host.rows);
-                tallest = tallest.max(height);
-                hosts.push(PlacedHost {
-                    key: host.key.clone(),
-                    rect: Rect {
-                        left: card_slot(width, columns, column).0,
-                        top: y,
-                        width: card,
-                        height,
-                    },
-                    rows: host.rows,
-                });
-            }
-            y += tallest;
-        }
+        let hosts = card_lines(&section.hosts, width, columns, &mut y);
         let empty = section.hosts.is_empty().then(|| {
             let placed = if shape.dragging {
                 // The whole row of the grid.
@@ -381,6 +441,9 @@ fn lay_out_cards(shape: &ListShape) -> ListLayout {
             empty,
         });
     }
+    if unsaved_at == shape.sections.len() {
+        place_unsaved(&mut y);
+    }
     ListLayout {
         cards: true,
         width,
@@ -388,6 +451,7 @@ fn lay_out_cards(shape: &ListShape) -> ListLayout {
         header: None,
         local,
         sections,
+        unsaved,
         sorted: Vec::new(),
         card_track: card_width(width, columns),
     }
@@ -421,7 +485,40 @@ fn lay_out_table(shape: &ListShape) -> ListLayout {
         rect
     });
     let mut sections = Vec::with_capacity(shape.sections.len());
-    for section in &shape.sections {
+    let mut unsaved = None;
+    let unsaved_at = unsaved_at(shape);
+    let mut place_unsaved = |y: &mut f32| {
+        if shape.unsaved.is_empty() {
+            return;
+        }
+        if shape.unsaved_heading {
+            *y += TABLE_HEADING_GAP;
+        }
+        let top = *y;
+        let heading = shape.unsaved_heading.then(|| {
+            let rect = Rect {
+                left: 0.,
+                top: *y,
+                width,
+                height: TABLE_ROW_HEIGHT,
+            };
+            *y += TABLE_ROW_HEIGHT;
+            rect
+        });
+        let hosts: Vec<PlacedHost> = shape.unsaved.iter().map(|host| row(y, host)).collect();
+        unsaved = Some(PlacedSection {
+            key: UNSAVED_SECTION.into(),
+            top,
+            bottom: *y,
+            heading,
+            hosts,
+            empty: None,
+        });
+    };
+    for (index, section) in shape.sections.iter().enumerate() {
+        if index == unsaved_at {
+            place_unsaved(&mut y);
+        }
         // The gap above a heading is its margin, outside the section's own box.
         if !section.headless {
             y += TABLE_HEADING_GAP;
@@ -472,6 +569,9 @@ fn lay_out_table(shape: &ListShape) -> ListLayout {
             empty,
         });
     }
+    if unsaved_at == shape.sections.len() {
+        place_unsaved(&mut y);
+    }
     let sorted: Vec<PlacedHost> = shape.sorted.iter().map(|host| row(&mut y, host)).collect();
     ListLayout {
         cards: false,
@@ -485,6 +585,7 @@ fn lay_out_table(shape: &ListShape) -> ListLayout {
         }),
         local,
         sections,
+        unsaved,
         sorted,
         card_track: 0.,
     }
@@ -667,6 +768,8 @@ mod tests {
             width: PICTURED,
             local_rows: Some(0),
             sections,
+            unsaved: Vec::new(),
+            unsaved_heading: false,
             sorted: Vec::new(),
             dragging: false,
         }
@@ -815,6 +918,67 @@ mod tests {
         let (kind, rect) = dragging.sections[1].empty.expect("where to drop");
         assert_eq!(kind, EmptyFolder::DropHere);
         near(rect.width, PICTURED);
+    }
+
+    /// The hosts with kept sessions that are no saved host follow the hosts in no folder,
+    /// under a heading of their own where the folders have theirs; nothing is dropped
+    /// among them and the arrow keys pass them by.
+    #[test]
+    fn the_hosts_that_are_not_saved_stand_between_the_unfiled_hosts_and_the_folders() {
+        let sections = || {
+            vec![
+                section("file:unfiled", true, &[("a", 0)]),
+                section("folder:lab", false, &[("b", 0)]),
+            ]
+        };
+        let layout = lay_out(&ListShape {
+            unsaved: vec![host("target:ops@build-01", 2)],
+            unsaved_heading: true,
+            ..cards(sections())
+        });
+        let unsaved = layout.unsaved.as_ref().expect("placed");
+        assert_eq!(unsaved.key, UNSAVED_SECTION);
+        // This computer ends at 64 and the unfiled hosts at 128.
+        near(unsaved.top, 128.);
+        near(unsaved.heading.expect("a heading").top, 136.);
+        let card = &unsaved.hosts[0];
+        near(card.rect.top, 168.);
+        near(card.rect.height, HOST_CARD_HEIGHT + card_rows_height(2));
+        near(unsaved.bottom, 286.);
+        near(layout.sections[1].top, 286.);
+        assert_eq!(layout.host("target:ops@build-01"), None);
+        assert_eq!(layout.card_bounds("target:ops@build-01"), None);
+        assert_eq!(
+            hit_test(&layout, 10., 200.),
+            None,
+            "no host is dropped among them"
+        );
+
+        // As rows of the table.
+        let layout = lay_out(&ListShape {
+            unsaved: vec![host("target:ops@build-01", 2)],
+            unsaved_heading: true,
+            ..table(sections())
+        });
+        let unsaved = layout.unsaved.as_ref().expect("placed");
+        near(unsaved.top, 102.);
+        near(unsaved.heading.expect("a heading").top, 102.);
+        near(unsaved.hosts[0].rect.top, 134.);
+        near(unsaved.bottom, 226.);
+        near(layout.sections[1].top, 232.);
+
+        // A table a column sorts has no headings: they come ahead of its rows.
+        let layout = lay_out(&ListShape {
+            unsaved: vec![host("target:ops@build-01", 0)],
+            sorted: vec![host("a", 0)],
+            ..table(Vec::new())
+        });
+        let unsaved = layout.unsaved.as_ref().expect("placed");
+        assert_eq!(unsaved.heading, None);
+        near(unsaved.hosts[0].rect.top, 64.);
+        near(layout.sorted[0].rect.top, 96.);
+        // Without any there is no box for them.
+        assert_eq!(lay_out(&cards(sections())).unsaved, None);
     }
 
     // The table.

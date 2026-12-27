@@ -2,7 +2,7 @@
 //! beneath a host and for the bar above them (`useSidebarSessions`,
 //! `session-row-actions.ts`, the handlers of `SessionSidebar.tsx`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
@@ -14,30 +14,30 @@ use muxus_app::hosts::session_row_actions::{
     SessionRowOpening, close_session_row, open_session_row,
 };
 use muxus_app::hosts::sidebar_sessions::{
-    KeptHostsInput, KeptListing, list_kept_hosts, sidebar_tabs,
+    KeptHostsInput, KeptLink, KeptListing, list_kept_hosts, sidebar_tabs,
 };
 use muxus_app::model::SessionProfile;
 use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
 use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, typed_host};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::pane_actions::shows_kept_terminal;
-use muxus_app::state::session_actions::{OpenOptions, connect_managed_host_with, connect_target};
+use muxus_app::state::session_actions::{OpenOptions, connect_managed_host_as};
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
-use muxus_ui::gpui_kit::{App, Context, Global, Pixels, Point, Window};
-use muxus_ui::theme::Status;
+use muxus_ui::gpui_kit::{App, Context, EntityId, Global, Pixels, Point, Window};
 
 use crate::ui::shell::{AppShell, ShellMenu};
-use crate::ui::sidebar::{SidebarAction, SidebarFeed};
+use crate::ui::sidebar::{SidebarAction, SidebarFeed, UnlistedKept};
 
 /// The hosts on which something keeps sessions running, and their sessions as they were
-/// last read (`useRexHostsStore`): one for every window, as the client state it is kept in
-/// is. Whoever reads the servers puts what they found here (`KeptHosts::remember`,
-/// `set_link`), and whoever keeps the client state reads and writes its item
-/// (`KeptHosts::take_item`, `to_item`); the Hosts panel lists what is in it.
+/// last read (`useRexHostsStore`), as each window lists them: the hosts are the same in
+/// every window, as the client state they are kept in is, and how current each is is the
+/// window's own. The window's Rex hub reads the servers and keeps the client state; what it
+/// holds is put here after every change ([`AppShell::set_kept_hosts`]), and the Hosts panel
+/// lists what is in it.
 #[derive(Default)]
-struct KeptHostsStore(KeptHosts);
+struct KeptHostsStore(HashMap<EntityId, KeptHosts>);
 
 impl Global for KeptHostsStore {}
 
@@ -55,15 +55,22 @@ fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     environment_tab_icon(profile)
 }
 
-pub(crate) fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
-    &mut cx.default_global::<KeptHostsStore>().0
+fn kept_hosts(cx: &mut App, window: EntityId) -> &mut KeptHosts {
+    cx.default_global::<KeptHostsStore>()
+        .0
+        .entry(window)
+        .or_default()
 }
 
 impl AppShell {
     /// The hosts whose kept sessions the panel lists (`listRexHosts`), and the rows whose
     /// sessions are folded away.
-    fn kept_listings(&self, cx: &mut Context<Self>) -> (Vec<KeptListing>, BTreeSet<String>) {
-        let kept = kept_hosts(cx);
+    pub(crate) fn kept_listings(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Vec<KeptListing>, BTreeSet<String>) {
+        let window = cx.entity_id();
+        let kept = kept_hosts(cx, window);
         let folded: BTreeSet<String> = kept.collapsed.iter().cloned().collect();
         // Nothing was found anywhere: no host has to be looked up for it.
         if kept.order.is_empty() {
@@ -77,7 +84,7 @@ impl AppShell {
             .filter_map(listed_host_for_managed)
             .map(|host| (host.key.clone(), host))
             .collect();
-        let kept = kept_hosts(cx);
+        let kept = kept_hosts(cx, window);
         let listings = list_kept_hosts(KeptHostsInput {
             order: &kept.order,
             records: &kept.hosts,
@@ -89,6 +96,52 @@ impl AppShell {
             saved_ready: true,
         });
         (listings, folded)
+    }
+
+    /// What is known of the hosts whose kept sessions the panel does not list: those taken
+    /// out of the sidebar by hand, and those that keep nothing yet. Their menus put the
+    /// sessions back, or start a first one.
+    fn unlisted_kept(
+        &self,
+        listings: &[KeptListing],
+        cx: &mut Context<Self>,
+    ) -> BTreeMap<String, UnlistedKept> {
+        let window = cx.entity_id();
+        let kept = kept_hosts(cx, window);
+        if kept.hosts.len() == listings.len() {
+            return BTreeMap::new();
+        }
+        kept.hosts
+            .iter()
+            .filter(|(key, _)| !listings.iter().any(|listing| listing.host.key == **key))
+            .map(|(key, record)| {
+                let unlisted = UnlistedKept {
+                    record: record.clone(),
+                    link: kept.links.get(key).cloned(),
+                };
+                (key.clone(), unlisted)
+            })
+            .collect()
+    }
+
+    /// What the window's Rex hub holds of the hosts that keep sessions, after every change
+    /// of it: the item it keeps in the client state, and how current each host is here.
+    pub(crate) fn set_kept_hosts(
+        &mut self,
+        item: &str,
+        links: HashMap<String, KeptLink>,
+        cx: &mut Context<Self>,
+    ) {
+        let window = cx.entity_id();
+        let kept = kept_hosts(cx, window);
+        let mut changed = kept.take_item(Some(item));
+        if kept.links != links {
+            kept.links = links;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Before each frame: what runs where, for the rows beneath the hosts. The panel
@@ -113,6 +166,15 @@ impl AppShell {
             .filter_map(|tab| Some((tab.id.clone(), shown_icon(tab)?)))
             .collect();
         let (listings, folded) = self.kept_listings(cx);
+        // The hosts listed are kept current while they are on screen.
+        self.watch_rex_hosts(
+            listings
+                .iter()
+                .map(|listing| listing.host.key.clone())
+                .collect(),
+            cx,
+        );
+        let unlisted = self.unlisted_kept(&listings, cx);
         let feed = SidebarFeed {
             tabs,
             active_id: self.tabs.active_id.clone(),
@@ -120,6 +182,7 @@ impl AppShell {
             icons,
             listings,
             folded,
+            unlisted,
         };
         // The hosts tabs list the same hosts and what runs on them.
         self.sync_hosts_tabs(&feed, window, cx);
@@ -173,8 +236,12 @@ impl AppShell {
                 cx.notify();
                 false
             }
-            HostOpening::Connect { .. } => {
-                self.connect_host(host, None, cx);
+            HostOpening::Connect { plain } => {
+                if plain {
+                    self.connect_host_plain(host, cx);
+                } else {
+                    self.connect_host(host, None, cx);
+                }
                 true
             }
             HostOpening::Nothing => false,
@@ -203,6 +270,7 @@ impl AppShell {
         // Without page views in this build a page opens in a browser: it has no tab to
         // place.
         let hosts = self.open_web_hosts_of(&dragged, cx);
+        let new = self.new_terminals(false, cx);
         let guard = &mut self.launch_guard;
         let now = Instant::now();
         open_dragged_hosts(
@@ -213,7 +281,15 @@ impl AppShell {
             beside,
             // What is dropped on a pane belongs there, a page set to open in the browser too.
             |tabs, host| {
-                connect_managed_host_with(tabs, guard, host, None, OpenOptions::in_tab(), now)
+                connect_managed_host_as(
+                    tabs,
+                    guard,
+                    host,
+                    None,
+                    OpenOptions::in_tab(),
+                    now,
+                    &|profile, saved| new.profile(profile, saved),
+                )
             },
         );
         self.tabs_changed(cx);
@@ -240,42 +316,37 @@ impl AppShell {
             }
             SidebarAction::OpenSession(node) => match open_session_row(&node) {
                 SessionRowOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, tab),
-                // A session a server keeps: the tab that shows it comes to the front.
-                // Attaching to one that has no tab here is the server's package's.
-                SessionRowOpening::KeptSession { .. } | SessionRowOpening::KeptTerminal { .. } => {
-                    match close_session_row(&node).first() {
-                        Some(tab) => go_to_tab(&mut self.tabs, tab),
-                        None => self.show_toast(
-                            Status::Info,
-                            "This session has no tab in this window.",
-                            cx,
-                        ),
-                    }
+                // A session a server keeps, or one terminal of it: the window's Rex hub
+                // attaches to it, or brings the tabs that show it to the front.
+                SessionRowOpening::KeptSession { host, session } => {
+                    self.open_kept_session(&host.key, session, None, cx)
                 }
+                SessionRowOpening::KeptTerminal {
+                    host,
+                    session,
+                    terminal,
+                } => self.open_kept_session(&host.key, session, Some(terminal), cx),
             },
             SidebarAction::CloseSession(node) => {
                 self.request_close_tabs(close_session_row(&node), window, cx);
             }
             SidebarAction::CloseTabs(ids) => self.request_close_tabs(ids, window, cx),
-            // Both are kept with the records of the hosts that keep sessions; the next
-            // frame's feed says them back to every window.
+            // Both are kept with the records of the hosts that keep sessions, which the
+            // window's Rex hub writes; what it holds then comes back to every window.
             SidebarAction::MoveSession { node, up } => {
                 let placement = self.sidebar.read(cx).session_placement(&node, up);
-                if let Some(placement) = placement
-                    && kept_hosts(cx).place_session(
+                if let Some(placement) = placement {
+                    self.place_kept_session(
                         &placement.host_key,
                         &placement.session,
                         &placement.target,
                         placement.edge,
-                    )
-                {
-                    cx.notify();
+                        cx,
+                    );
                 }
             }
             SidebarAction::FoldSessions { key, folded } => {
-                if kept_hosts(cx).set_collapsed(&key, folded) {
-                    cx.notify();
-                }
+                self.fold_kept_sessions(&key, folded, cx)
             }
             SidebarAction::ImportHosts => self.open_settings(
                 Some(SettingsTarget {
@@ -296,14 +367,7 @@ impl AppShell {
                 match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
                     HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
                     HostOpening::Connect { .. } => {
-                        connect_target(
-                            &mut self.tabs,
-                            &mut self.launch_guard,
-                            &target,
-                            &target,
-                            None,
-                            Instant::now(),
-                        );
+                        self.connect_to_target(&target, &target, None, cx);
                     }
                     // Its tabs are listed beneath its row: there is no second list to open.
                     HostOpening::ListSessions | HostOpening::Nothing => {}

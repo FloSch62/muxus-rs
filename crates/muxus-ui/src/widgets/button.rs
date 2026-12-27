@@ -340,6 +340,8 @@ pub struct Button {
     font_size: Option<f32>,
     end_icon_turned: bool,
     mono: bool,
+    flat: bool,
+    min_height: Option<f32>,
 }
 
 impl Button {
@@ -369,7 +371,16 @@ impl Button {
             font_size: None,
             end_icon_turned: false,
             mono: false,
+            flat: false,
+            min_height: None,
         }
+    }
+
+    /// `disableElevation`: a contained button without its shadow, at rest and
+    /// with the keyboard on it.
+    pub fn disable_elevation(mut self) -> Self {
+        self.flat = true;
+        self
     }
 
     /// `sx={{ fontSize }}` on the label (the line height stays 1.75 of it).
@@ -412,6 +423,12 @@ impl Button {
     /// `sx={{ px }}` in px, replacing the size's padding.
     pub fn padding_x(mut self, padding: f32) -> Self {
         self.padding_x = Some(padding);
+        self
+    }
+
+    /// `sx={{ minHeight }}` in px: the button is at least that tall, its label in the middle.
+    pub fn min_height(mut self, height: f32) -> Self {
+        self.min_height = Some(height);
         self
     }
 
@@ -595,6 +612,9 @@ impl RenderOnce for Button {
         if self.full_width {
             button = button.w(relative(1.));
         }
+        if let Some(height) = self.min_height {
+            button = button.min_h(px(height));
+        }
         if let Some(bg) = bg {
             button = button.bg(bg);
         }
@@ -607,7 +627,7 @@ impl RenderOnce for Button {
         if let Some(width) = self.max_width {
             button = button.max_w(px(width)).min_w_0();
         }
-        if self.variant == ButtonVariant::Contained && !self.disabled {
+        if self.variant == ButtonVariant::Contained && !self.disabled && !self.flat {
             button = button.shadow(elevation(2, theme));
         }
         if let Some(icon_name) = &self.start_icon {
@@ -663,7 +683,7 @@ impl RenderOnce for Button {
         }
         if !self.disabled {
             button = button.tab_stop_with_ripple(focus::ripple(fg, bg), false);
-            if self.variant == ButtonVariant::Contained {
+            if self.variant == ButtonVariant::Contained && !self.flat {
                 // `&.Mui-focusVisible { boxShadow: theme.shadows[6] }`.
                 let raised = elevation(6, theme);
                 button = button.focus_visible(move |s| s.shadow(raised));

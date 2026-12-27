@@ -41,6 +41,7 @@ use crate::login_sequence::{
     LoginSequenceHost, LoginSequenceSession, LoginSequenceSessionOptions, resolve_login_sequence,
 };
 
+mod rex;
 mod system_ssh;
 mod tmux;
 mod wsl;
@@ -814,6 +815,22 @@ impl Session {
                 .on_close(move || recorder.end(SessionEndStatus::Disconnected));
         }
 
+        // A terminal a Rex server keeps is attached to, on this computer or over SSH.
+        if let Some((kept, target)) = rex::rex_target(&profile) {
+            let unattended = lock(&self.io).unattended;
+            return self
+                .rex(
+                    kept,
+                    target,
+                    fresh_transport,
+                    unattended,
+                    cols,
+                    rows,
+                    recorder,
+                    handle_logging,
+                )
+                .await;
+        }
         // A pane a host's tmux keeps is attached to, on this computer, in one of its WSL
         // distributions or over SSH.
         if let Some((host, target)) = tmux::tmux_target(&profile) {

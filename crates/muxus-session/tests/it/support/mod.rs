@@ -3,6 +3,11 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod real_rex;
+#[cfg(unix)]
+pub mod rex;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

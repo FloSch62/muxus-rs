@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use super::pane_actions::{ToolSource, choose_pane, open_tool, tools_of};
-use super::session_actions::{LaunchGuard, OpenOptions, connect_managed_host_with};
+use super::session_actions::{AsNewTerminal, LaunchGuard, OpenOptions, connect_managed_host_as};
 use super::tab_canvas::{can_place_tab_beside, tab_view_of};
 use super::tab_state::{Edge, TabsState, TerminalTab};
 use super::tab_views::{
@@ -674,7 +674,8 @@ pub enum DropOutcome {
     },
 }
 
-/// Do what was aimed. `hosts` are the hosts a drag out of the lists holds, in their order.
+/// Do what was aimed. `hosts` are the hosts a drag out of the lists holds, in their order;
+/// each opens what new terminals are set to be (`as_new`), as it does from its row.
 pub fn drop_on_canvas(
     state: &mut TabsState,
     drag: &CanvasDrag,
@@ -682,6 +683,7 @@ pub fn drop_on_canvas(
     hosts: &[ManagedHost],
     guard: &mut LaunchGuard,
     now: Instant,
+    as_new: AsNewTerminal<'_>,
 ) -> DropOutcome {
     let there = tab_at(state, zone).map(|tab| tab.id.clone());
     match drag {
@@ -782,7 +784,15 @@ pub fn drop_on_canvas(
                 // What is dropped on a pane belongs there, a page set to open in the
                 // browser too (`inTab`).
                 let id = open_at(state, &place, |state| {
-                    connect_managed_host_with(state, guard, host, None, OpenOptions::in_tab(), now);
+                    connect_managed_host_as(
+                        state,
+                        guard,
+                        host,
+                        None,
+                        OpenOptions::in_tab(),
+                        now,
+                        as_new,
+                    );
                 });
                 let pane_id = id.and_then(|id| state.tab(&id).map(|tab| tab.pane_id.clone()));
                 if let Some(pane_id) = pane_id {

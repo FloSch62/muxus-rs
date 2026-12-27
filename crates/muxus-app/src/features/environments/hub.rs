@@ -23,6 +23,8 @@ use super::model::{
     discovery_enabled_for, environment_badges, live_connection_for,
 };
 use crate::features::forwarding::start::{DialAnswer, DialPrompt};
+use crate::features::rex::hosts::KeptFound;
+use crate::features::rex::sessions::KeptReading;
 use crate::hosts::wsl::{wsl_running, wsl_source};
 use crate::model::{SavedHostProfile, SshHostEntry, SshProfile};
 use muxus_core::api::WslDistribution;
@@ -89,12 +91,46 @@ pub enum EnvironmentsHubEvent {
         prompt: DialPrompt,
         reply: async_channel::Sender<DialAnswer>,
     },
+    /// A host was read: what the reading said of its Rex and its tmux, for whoever
+    /// remembers the hosts sessions are kept on (the end of `readHost`).
+    Read {
+        host: EnvironmentHost,
+        found: KeptFound,
+    },
+    /// The panel closed and lets go of a login to a host whose sessions are kept current:
+    /// whoever keeps them takes the connection over, or closes it
+    /// (`releaseEnvironmentDials`).
+    Released(ReleasedDial),
+}
+
+/// A connection the panel dialed and no longer needs.
+#[derive(Clone)]
+pub struct ReleasedDial {
+    pub host: EnvironmentHost,
+    pub conn_id: String,
+    pub handle: Arc<SessionHandle>,
+    /// Says once that the transport went away by itself, with the server's reason when it
+    /// gave one.
+    pub closed: async_channel::Receiver<Option<String>>,
+}
+
+/// What whoever keeps the hosts' Rex and tmux sessions current holds of them (`kept` and
+/// `keepsRexCurrent` of `client/src/environments.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptLogins {
+    /// The connections kept to hosts for their sessions, by host key: the panel reads over
+    /// one instead of logging in again.
+    pub connections: HashMap<String, String>,
+    /// The hosts whose sessions are kept current: only such a host needs the panel's login
+    /// after the panel closes.
+    pub current: HashSet<String>,
 }
 
 /// A shell-less transport the panel dialed.
 struct Dial {
     conn_id: String,
     handle: Arc<SessionHandle>,
+    closed: async_channel::Receiver<Option<String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +147,7 @@ pub struct EnvironmentsHub {
     /// Hosts being read now.
     reading: HashSet<String>,
     dials: HashMap<String, Dial>,
+    kept: KeptLogins,
     input: HubInput,
     ssh_hosts: Vec<SshHostEntry>,
     saved_profiles: Vec<SavedHostProfile>,
@@ -136,6 +173,7 @@ impl EnvironmentsHub {
             store: EnvironmentsStore::default(),
             reading: HashSet::new(),
             dials: HashMap::new(),
+            kept: KeptLogins::default(),
             input: HubInput {
                 // Nothing is read until the window says what it shows.
                 discover: false,
@@ -331,16 +369,55 @@ impl EnvironmentsHub {
         &self.live_keys
     }
 
-    /// Whether Muxus can read the host now without connecting: this computer, a WSL
-    /// distribution that runs, a connected tab, or the panel's own connection
-    /// (`hostConnected`).
+    /// Whether Muxus can read the host now without connecting: this computer, a connected tab,
+    /// a WSL distribution (listed only while it runs), the panel's own connection, or one
+    /// kept for the host's sessions (`hostConnected`).
     pub fn host_connected(&self, host: &EnvironmentHost) -> bool {
         if let Some(distribution) = &host.wsl {
             return wsl_running(&self.wsl, distribution);
         }
         host.profile.is_none()
             || self.dials.contains_key(&host.key)
+            || self.kept.connections.contains_key(&host.key)
             || live_connection_for(&self.input.tabs, host).is_some()
+    }
+
+    /// The connections the panel dialed, by host key: whoever lists a host's sessions reads
+    /// them over one instead of logging in again (`dials` of `environmentSource`).
+    pub fn dialed(&self) -> HashMap<String, String> {
+        self.dials
+            .iter()
+            .map(|(key, dial)| (key.clone(), dial.conn_id.clone()))
+            .collect()
+    }
+
+    /// What is held of the hosts whose sessions are listed, whenever it changed.
+    pub fn set_kept_logins(&mut self, kept: KeptLogins, cx: &mut Context<Self>) {
+        if self.kept != kept {
+            self.kept = kept;
+            cx.notify();
+        }
+    }
+
+    /// What a host showed over a connection that is gone is not current any more: it is
+    /// marked as not connected, so the panel reads it again when it is asked for
+    /// (`markDisconnected`).
+    pub fn mark_disconnected(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.store.get(key) else {
+            return;
+        };
+        if entry.status != EnvironmentStatus::Ready
+            || self.reading.contains(key)
+            || self.host_connected(&entry.host)
+        {
+            return;
+        }
+        let host = entry.host.clone();
+        self.store.update(
+            &host,
+            EntryPatch::status(EnvironmentStatus::Offline, Some("Not connected.".into())),
+        );
+        cx.notify();
     }
 
     /// Drop what is known about hosts nobody is connected to, so nothing is shown for them.
@@ -507,6 +584,33 @@ impl EnvironmentsHub {
         cx.notify();
     }
 
+    /// A host's Rex and tmux were read alone (`RexHubEvent::Read`): what they said takes the
+    /// place of their last reading in the host's entry, where there is one (the end of
+    /// `refreshRex`).
+    pub fn show_kept_reading(
+        &mut self,
+        host: &EnvironmentHost,
+        reading: &KeptReading,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.entry(&host.key) else {
+            return;
+        };
+        let (environments, problems) = reading.panel_after(&entry.environments, &entry.problems);
+        if environments == entry.environments && problems == entry.problems {
+            return;
+        }
+        self.store.update(
+            host,
+            EntryPatch {
+                environments: Some(environments),
+                problems: Some(problems),
+                ..EntryPatch::default()
+            },
+        );
+        cx.notify();
+    }
+
     /// Toggle the panel from a sidebar mark: open on `key`, or close when it already shows it.
     pub fn toggle_host(&mut self, key: &str, cx: &mut Context<Self>) {
         let scope = if self.panel.host_key() == Some(key) {
@@ -543,8 +647,26 @@ impl EnvironmentsHub {
     }
 
     fn release_dials(&mut self, cx: &mut Context<Self>) {
-        for (_, dial) in self.dials.drain() {
-            dial.handle.close();
+        let dials: Vec<(String, Dial)> = self.dials.drain().collect();
+        for (key, dial) in dials {
+            // Only a host whose sessions are kept current needs the panel's login after the
+            // panel closes.
+            let host = self
+                .store
+                .get(&key)
+                .filter(|_| {
+                    self.kept.current.contains(&key) && !self.kept.connections.contains_key(&key)
+                })
+                .map(|entry| entry.host.clone());
+            match host {
+                Some(host) => cx.emit(EnvironmentsHubEvent::Released(ReleasedDial {
+                    host,
+                    conn_id: dial.conn_id,
+                    handle: dial.handle,
+                    closed: dial.closed,
+                })),
+                None => dial.handle.close(),
+            }
         }
         self.forget_disconnected_hosts(None, cx);
     }
@@ -573,6 +695,9 @@ impl EnvironmentsHub {
         if let Some(dial) = self.dials.get(&host.key) {
             return Task::ready(Ok(Some(EnvironmentSource::ssh(dial.conn_id.clone()))));
         }
+        if let Some(conn_id) = self.kept.connections.get(&host.key) {
+            return Task::ready(Ok(Some(EnvironmentSource::ssh(conn_id.clone()))));
+        }
         if !interactive || !self.panel.is_open() {
             return Task::ready(Ok(None));
         }
@@ -583,11 +708,13 @@ impl EnvironmentsHub {
             let (handle, conn_id) = dial(&backend, &profile, keepalive, &this, cx).await?;
             let handle = Arc::new(handle);
             this.update(cx, |this, cx| {
+                let (gone, closed) = async_channel::bounded(1);
                 this.dials.insert(
                     key.clone(),
                     Dial {
                         conn_id: conn_id.clone(),
                         handle: handle.clone(),
+                        closed,
                     },
                 );
                 // When the transport goes away, so does the dial.
@@ -595,11 +722,18 @@ impl EnvironmentsHub {
                 let closed_key = key.clone();
                 let closed_conn = conn_id.clone();
                 cx.spawn(async move |this, cx| {
+                    let mut reason = None;
                     while let Some(event) = watched.next_event().await {
-                        if matches!(event, SessionEvent::Closed { .. }) {
-                            break;
+                        match event {
+                            SessionEvent::Message(TerminalServerMessage::Exit {
+                                message, ..
+                            }) => reason = message.filter(|message| !message.is_empty()),
+                            SessionEvent::Closed { .. } => break,
+                            _ => {}
                         }
                     }
+                    // Whoever took the login over when the panel closed hears of it here.
+                    let _ = gone.try_send(reason);
                     let _ = this.update(cx, |this, _| {
                         if this
                             .dials
@@ -656,6 +790,17 @@ impl EnvironmentsHub {
             let patch = read_host(&backend, &host, options, &this, cx).await;
             let _ = this.update(cx, |this, cx| {
                 this.reading.remove(&host.key);
+                // What keeps sessions there is remembered beyond this reading: the sidebar
+                // lists it.
+                if let (Some(EnvironmentStatus::Ready), Some(environments)) =
+                    (patch.status, &patch.environments)
+                {
+                    let problems = patch.problems.as_deref().unwrap_or_default();
+                    cx.emit(EnvironmentsHubEvent::Read {
+                        host: host.clone(),
+                        found: KeptFound::of_reading(environments, problems),
+                    });
+                }
                 // A host forgotten while it was read stays forgotten.
                 if this.store.get(&host.key).is_some() {
                     this.store.update(&host, patch);

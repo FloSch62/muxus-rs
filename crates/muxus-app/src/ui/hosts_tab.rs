@@ -6,8 +6,9 @@ use std::collections::HashMap;
 
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::{
-    DraggedHosts, HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput,
+    DraggedHosts, HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput, UnsavedAsk,
 };
+use muxus_app::features::rex::host_mark::HostMarkAsk;
 use muxus_app::sidebar::host_drag::HostDragState;
 use muxus_app::state::workspace_layout::ViewKind;
 use muxus_ui::gpui_kit::prelude::*;
@@ -17,7 +18,7 @@ use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::{SidebarAction, SidebarFeed};
 use crate::ui::sidebar_dnd::{DraggedTreeRow, HostDrop};
-use crate::ui::sidebar_menus::SidebarMenu;
+use crate::ui::sidebar_menus::{KeptAsk, NewOn, SidebarMenu};
 
 /// The view of one hosts tab.
 struct KeptTab {
@@ -203,7 +204,12 @@ impl AppShell {
                     view.update(cx, |tab, cx| tab.clear_search(window, cx));
                 }
             }
-            HostsTabEvent::OpenLocalTerminal { .. } => self.open_local(None, cx),
+            // An ordinary terminal where that was asked for, whatever new terminals are
+            // set to be.
+            HostsTabEvent::OpenLocalTerminal { plain: true } => {
+                self.open_plain_terminal(&NewOn::Local, cx)
+            }
+            HostsTabEvent::OpenLocalTerminal { plain: false } => self.open_local(None, cx),
             HostsTabEvent::QuickConnect(target) => self.on_hosts_panel_action(
                 SidebarAction::OpenTypedHost {
                     target,
@@ -227,14 +233,21 @@ impl AppShell {
             HostsTabEvent::ImportHosts => {
                 self.on_hosts_panel_action(SidebarAction::ImportHosts, window, cx)
             }
-            // Nothing in the window starts a session a server keeps yet, so the + starts
-            // the ordinary one without asking which.
-            HostsTabEvent::NewSessionMenu { host, .. } => match host {
-                Some(host) => {
-                    self.connect_host(&host, None, cx);
-                }
-                None => self.open_local(None, cx),
-            },
+            // The + of a host where new terminals are set to be asked for: which kind.
+            HostsTabEvent::NewSessionMenu {
+                host,
+                position,
+                servers,
+            } => menu(
+                self,
+                SidebarMenu::NewOnHost {
+                    on: host.map_or(NewOn::Local, NewOn::Host),
+                    servers,
+                    position,
+                },
+                Vec::new(),
+                cx,
+            ),
             HostsTabEvent::HostMenu {
                 host,
                 position,
@@ -309,6 +322,68 @@ impl AppShell {
             }),
             HostsTabEvent::Environments(key) => self.on_sidebar_action(
                 &SidebarAction::Environments(EnvironmentsRequest::Toggle(key)),
+                window,
+                cx,
+            ),
+            HostsTabEvent::KeptMark { key, ask } => {
+                let ask = match ask {
+                    HostMarkAsk::StopConnecting => KeptAsk::StopConnecting,
+                    HostMarkAsk::StartServer => KeptAsk::StartServer,
+                    // Sign in, try again, or read: each connects for the host's sessions.
+                    HostMarkAsk::Connect => KeptAsk::Read,
+                };
+                self.on_sidebar_action(&SidebarAction::KeptSessions { key, ask }, window, cx);
+            }
+            HostsTabEvent::UnsavedHost { key, ask } => {
+                // A destination that was only typed is opened as it was typed.
+                let target = self
+                    .rex_host(&key, cx)
+                    .and_then(|host| host.profile)
+                    .map(|ssh| ssh.target);
+                match (ask, target) {
+                    (UnsavedAsk::Open { new_session }, Some(target)) => self.on_hosts_panel_action(
+                        SidebarAction::OpenTypedHost {
+                            target,
+                            new_session,
+                        },
+                        window,
+                        cx,
+                    ),
+                    (UnsavedAsk::NewSessionMenu { position, servers }, Some(target)) => menu(
+                        self,
+                        SidebarMenu::NewOnHost {
+                            on: NewOn::Typed { key, target },
+                            servers,
+                            position,
+                        },
+                        Vec::new(),
+                        cx,
+                    ),
+                    (UnsavedAsk::Menu(position), _) => menu(
+                        self,
+                        SidebarMenu::KeptHost { key, position },
+                        Vec::new(),
+                        cx,
+                    ),
+                    (UnsavedAsk::Save, _) => {
+                        self.on_sidebar_action(&SidebarAction::SaveKeptHost { key }, window, cx)
+                    }
+                    // What is no destination opens nothing.
+                    (UnsavedAsk::Open { .. } | UnsavedAsk::NewSessionMenu { .. }, None) => {}
+                }
+            }
+            HostsTabEvent::PlaceSession {
+                host,
+                session,
+                target,
+                edge,
+            } => self.on_sidebar_action(
+                &SidebarAction::PlaceSession {
+                    host,
+                    session,
+                    target,
+                    edge,
+                },
                 window,
                 cx,
             ),

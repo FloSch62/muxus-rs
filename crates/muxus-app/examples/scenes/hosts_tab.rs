@@ -11,27 +11,45 @@
 //! - `MUXUS_THEME=light|dark` (default light)
 //! - `MUXUS_HOSTS_TAB_SCENE`: `cards` (default), `table`, `running` (tabs open to
 //!   web-01, db-01 and this computer, listed beneath their cards), `table-running` (the
-//!   same as a table, sorted by name), `empty` (no saved host)
+//!   same as a table, sorted by name), `empty` (no saved host), `kept` (hosts whose Rex
+//!   keeps sessions: build-01 read as it is, others as they were last seen, one starting,
+//!   one whose server does not run, and two that are no saved host) and `table-kept`
+//!   (the same as a table)
 //! - `MUXUS_WINDOW=fullscreen` fills the monitor
 //! - `MUXUS_DATA_DIR=<dir>` keeps the sandbox there instead of a temp dir
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use muxus_app::features::environments::model::{
+    EnvironmentCount, EnvironmentHost, environment_badges, environment_host_for_managed,
+};
 use muxus_app::features::hosts_tab::{HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput};
 use muxus_app::features::launcher::demo::{demo_env, run_demo};
+use muxus_app::features::rex::demo::{DEMO_REX_FOLDER, DEMO_REX_HOST, demo_rex_environment};
+use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+use muxus_app::features::rex::sessions::typed_rex_host;
+use muxus_app::features::tmux::records::ListedHost;
+use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::group_managed_hosts;
+use muxus_app::hosts::kept_hosts::{KeptHosts, listed_host_for_managed};
 use muxus_app::hosts::sidebar_sessions::SidebarTab;
+use muxus_app::hosts::sidebar_sessions::{
+    KeptHostsInput, KeptLink, KeptLinkReason, KeptLinkState, KeptListing, list_kept_hosts,
+};
 use muxus_app::hosts::table::{HostsTableColumn, HostsTableSort};
 use muxus_app::model::Catalog;
 use muxus_app::model::demo::{demo_catalog, demo_folder_styles};
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::live_counts::LiveCounts;
 use muxus_app::state::tab_state::TabStatus;
+use muxus_core::environments::HostEnvironment;
+use muxus_core::rex::RexEnvironment;
 use muxus_store::prefs::state::HostsTabView;
 use muxus_ui::gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     div, px,
 };
+use serde_json::json;
 
 /// Where the pane shows the tab in the 1420x880 window of the screenshot.
 const PANE: (f32, f32, f32, f32) = (334., 97., 1079., 750.);
@@ -136,6 +154,163 @@ fn tab(id: &str, host_key: &str, title: &str, cwd: &str) -> SidebarTab {
     }
 }
 
+/// The demo host called `name`.
+fn host_called(catalog: &Catalog, name: &str) -> ManagedHost {
+    let ssh = &catalog.ssh;
+    group_managed_hosts(
+        &ssh.hosts,
+        &catalog.profiles,
+        &ssh.files,
+        Some(&ssh.path),
+        "",
+    )
+    .into_iter()
+    .flat_map(|group| group.hosts)
+    .find(|host| host.display_name() == name)
+    .unwrap_or_else(|| panic!("the demo lists no host called {name}"))
+}
+
+/// A Rex server that keeps one session of one terminal.
+fn one_session(label: &str, title: &str, cwd: &str) -> RexEnvironment {
+    serde_json::from_value(json!({
+        "version": "1.0.2",
+        "running": true,
+        "sessions": [{
+            "id": format!("session:{label}"),
+            "label": label,
+            "windows": [{
+                "id": format!("window:{label}"),
+                "label": "Window 1",
+                "terminals": [{
+                    "id": format!("block:{label}"),
+                    "label": "shell",
+                    "title": title,
+                    "cwd": cwd,
+                }],
+                "layout": { "terminal": format!("block:{label}") },
+            }],
+        }],
+    }))
+    .expect("a Rex server")
+}
+
+/// What the `kept` scenes list: the hosts whose Rex keeps sessions with how current each
+/// is here, and the mark of what the build host runs.
+fn kept_hosts(catalog: &Catalog) -> (Vec<KeptListing>, HashMap<String, Vec<EnvironmentCount>>) {
+    const MINUTE: i64 = 60_000;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let saved = |name: &str| {
+        environment_host_for_managed(&host_called(catalog, name)).expect("a host with a shell")
+    };
+    let typed = |target: &str| typed_rex_host(target).expect("a destination");
+    let offline = |reason: Option<KeptLinkReason>, problem: Option<&str>| KeptLink {
+        state: KeptLinkState::Offline,
+        reason,
+        problem: problem.map(str::to_owned),
+    };
+    let build = demo_rex_environment();
+    let stopped = RexEnvironment {
+        running: false,
+        ..RexEnvironment::default()
+    };
+    // Each host, what its Rex keeps, how long ago that was read, and how current it is.
+    let found: Vec<(EnvironmentHost, RexEnvironment, i64, KeptLink)> = vec![
+        (
+            saved(DEMO_REX_HOST),
+            build.clone(),
+            0,
+            KeptLink::of(KeptLinkState::Live),
+        ),
+        (
+            saved("cache-01"),
+            one_session("warm-up", "redis-cli --pipe", "/srv/cache"),
+            5 * MINUTE,
+            offline(
+                Some(KeptLinkReason::Unreachable),
+                Some("connect ETIMEDOUT 10.20.0.31:22"),
+            ),
+        ),
+        (
+            saved("db-01"),
+            one_session("migrate", "psql edge", "/var/lib/postgresql"),
+            125 * MINUTE,
+            offline(Some(KeptLinkReason::Login), None),
+        ),
+        (
+            saved("web-02"),
+            one_session("deploy", "tail -f deploy.log", "/srv/edge"),
+            MINUTE,
+            offline(None, None),
+        ),
+        (
+            saved("web-01"),
+            one_session("access", "tail -f access.log", "/var/log/nginx"),
+            2 * MINUTE,
+            KeptLink::of(KeptLinkState::Connecting),
+        ),
+        (
+            saved("bastion"),
+            stopped,
+            0,
+            KeptLink::of(KeptLinkState::Live),
+        ),
+        (
+            typed("ops@staging-7"),
+            one_session("rollout", "deploy.sh staging", "~/src/edge"),
+            0,
+            KeptLink::of(KeptLinkState::Live),
+        ),
+        (
+            typed("root@10.20.0.44"),
+            one_session("rescue", "fsck /dev/sdb1", "/root"),
+            40 * MINUTE,
+            offline(Some(KeptLinkReason::Unreachable), None),
+        ),
+    ];
+    let mut hosts = RexHosts::default();
+    let mut links = HashMap::new();
+    for (host, rex, ago, link) in found {
+        let read = KeptFound {
+            rex: Found::Read(rex),
+            tmux: Found::Absent,
+        };
+        hosts.remember(&host, &read, now - ago);
+        links.insert(host.key.clone(), link);
+    }
+    // As the window lists them: from what the hub stores, beside the hosts of the list.
+    let mut kept = KeptHosts::from_item(Some(&hosts.stored()));
+    kept.links = links;
+    let ssh = &catalog.ssh;
+    let listed: HashMap<String, ListedHost> = group_managed_hosts(
+        &ssh.hosts,
+        &catalog.profiles,
+        &ssh.files,
+        Some(&ssh.path),
+        "",
+    )
+    .into_iter()
+    .flat_map(|group| group.hosts)
+    .filter_map(|host| listed_host_for_managed(&host))
+    .map(|host| (host.key.clone(), host))
+    .collect();
+    let listings = list_kept_hosts(KeptHostsInput {
+        order: &kept.order,
+        records: &kept.hosts,
+        links: &kept.links,
+        hosts: &listed,
+        local: &ListedHost::local(),
+        config_ready: true,
+        saved_ready: true,
+    });
+    let marks = HashMap::from([(
+        host_key(catalog, DEMO_REX_HOST),
+        environment_badges(&[HostEnvironment::Rex(build)]),
+    )]);
+    (listings, marks)
+}
+
 pub fn main() {
     let scene = std::env::var("MUXUS_HOSTS_TAB_SCENE").unwrap_or_else(|_| "cards".into());
     let env = demo_env("hosts-tab", |_| {});
@@ -156,6 +331,24 @@ pub fn main() {
             column: (scene == "table-running").then_some(HostsTableColumn::Name),
             descending: false,
         };
+        let kept = scene.ends_with("kept").then(|| {
+            let (listings, marks) = kept_hosts(&catalog);
+            let build = host_key(&catalog, DEMO_REX_HOST);
+            let feed = HostsTabFeed {
+                tabs: vec![tab("tab-1", &build, DEMO_REX_HOST, DEMO_REX_FOLDER)],
+                active_id: Some("tab-1".into()),
+                listings,
+                ..HostsTabFeed::default()
+            };
+            let live = BTreeMap::from([(
+                build,
+                LiveCounts {
+                    connected: 1,
+                    connecting: 0,
+                },
+            )]);
+            (feed, live, marks)
+        });
         let feed = running.then(|| {
             let web = host_key(&catalog, "web-01");
             let db = host_key(&catalog, "db-01");
@@ -199,6 +392,11 @@ pub fn main() {
                 if let Some((feed, live)) = feed {
                     tab.set_feed(feed, cx);
                     tab.set_live(live, cx);
+                }
+                if let Some((feed, live, marks)) = kept {
+                    tab.set_feed(feed, cx);
+                    tab.set_live(live, cx);
+                    tab.set_environment_marks(marks, None, cx);
                 }
                 tab
             });

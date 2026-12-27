@@ -19,138 +19,23 @@ pub use crate::environments::{
     SessionServer, TMUX_ID_PATTERN, TMUX_NAME_PATTERN, is_tmux_id, is_tmux_name,
 };
 
-/// What a program in a pane reports about itself, such as a build that is still running
-/// (`RexProgramStatus`). tmux tells of it where it retains program status.
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProgramStatus {
-    /// idle, working, done, blocked, error.
-    pub state: String,
-    /// What a blocked program waits for, when it said: permission, question or auth.
-    pub kind: Option<String>,
-    /// The program that reported it, when it said.
-    pub app: Option<String>,
-    pub title: Option<String>,
-    pub message: Option<String>,
-    /// 0 to 100, when the program reports progress.
-    pub progress: Option<f64>,
-}
+// A tmux session is described as a Rex session is, a window as a window and a pane as a
+// terminal: upstream has one set of types for both servers, and so has this crate. The
+// names below say what the thing is where the code is about tmux.
 
+/// What a program in a pane reports about itself (`RexProgramStatus`). tmux tells of it
+/// where it retains program status.
+pub type ProgramStatus = crate::rex::RexProgramStatus;
 /// A pane of a tmux window: a terminal a tab attaches to (`RexTerminal`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TmuxPane {
-    pub id: String,
-    /// The program in it, or "shell" where tmux names none.
-    pub label: String,
-    /// The label was given by a person or a program. A tmux pane has no name of its own.
-    pub named: Option<bool>,
-    /// The title a program set. A pane is titled after its host until one does.
-    pub title: Option<String>,
-    /// A program run in the terminal set the title, not a shell at its prompt.
-    pub titled: Option<bool>,
-    /// The program in the foreground by the name it was started by, such as "vim".
-    pub process: Option<String>,
-    pub cwd: Option<String>,
-    pub columns: Option<u32>,
-    pub rows: Option<u32>,
-    /// The most urgent thing a program in it reports.
-    pub status: Option<ProgramStatus>,
-}
-
+pub type TmuxPane = crate::rex::RexTerminalInfo;
 /// horizontal: the parts sit left and right; vertical: top and bottom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LayoutDirection {
-    Horizontal,
-    Vertical,
-}
-
-/// How a window divides its space the way Muxus lays panes out: one terminal, or two parts
-/// side by side or stacked (`RexLayout`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SessionLayout {
-    Terminal {
-        terminal: String,
-    },
-    Split {
-        direction: LayoutDirection,
-        /// The first part's share, between 0 and 1.
-        ratio: f64,
-        first: Box<SessionLayout>,
-        second: Box<SessionLayout>,
-    },
-}
-
-impl SessionLayout {
-    /// The terminals of a layout in reading order (`rexLayoutTerminals`).
-    pub fn terminals(&self) -> Vec<&str> {
-        fn visit<'a>(node: &'a SessionLayout, ids: &mut Vec<&'a str>) {
-            match node {
-                SessionLayout::Terminal { terminal } => ids.push(terminal),
-                SessionLayout::Split { first, second, .. } => {
-                    visit(first, ids);
-                    visit(second, ids);
-                }
-            }
-        }
-        let mut ids = Vec::new();
-        visit(self, &mut ids);
-        ids
-    }
-}
-
+pub type LayoutDirection = crate::rex::RexLayoutDirection;
+/// How a window divides its space the way Muxus lays panes out (`RexLayout`).
+pub type SessionLayout = crate::rex::RexLayout;
 /// A tmux window (`RexWindow`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TmuxWindow {
-    pub id: String,
-    /// The name it was given, such as "Tests", or the program tmux names it after.
-    pub label: String,
-    /// The label was given by a person or a program: tmux no longer renames the window.
-    pub named: Option<bool>,
-    /// The pane that had the focus last.
-    pub focused: Option<String>,
-    pub terminals: Vec<TmuxPane>,
-    /// Absent for a window without panes to attach to.
-    pub layout: Option<SessionLayout>,
-}
-
+pub type TmuxWindow = crate::rex::RexWindow;
 /// A tmux session (`RexSession` with `server: 'tmux'`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxSession {
-    pub id: String,
-    pub label: String,
-    /// The server that keeps it. Absent: Rex, which is what a list from before tmux says.
-    pub server: Option<SessionServer>,
-    /// The window tmux has in front.
-    pub active_window: Option<String>,
-    pub windows: Vec<TmuxWindow>,
-}
-
-impl TmuxSession {
-    /// The server that keeps a session: Rex unless it says otherwise (`sessionServer`).
-    pub fn server(&self) -> SessionServer {
-        self.server.unwrap_or(SessionServer::Rex)
-    }
-
-    /// Every pane of the session, window by window (`rexTerminals`).
-    pub fn terminals(&self) -> impl Iterator<Item = &TmuxPane> {
-        self.windows
-            .iter()
-            .flat_map(|window| window.terminals.iter())
-    }
-
-    /// The window that holds a pane (`rexWindowOf`).
-    pub fn window_of(&self, pane: &str) -> Option<&TmuxWindow> {
-        self.windows
-            .iter()
-            .find(|window| window.terminals.iter().any(|terminal| terminal.id == pane))
-    }
-}
+pub type TmuxSession = crate::rex::RexSession;
 
 /// A host's tmux: the sessions its server keeps running. tmux starts its server with the
 /// first session, so a host without sessions has none running and needs none started.
@@ -176,14 +61,7 @@ pub struct TmuxReadingResponse {
 }
 
 /// The side of a pane a new one is split off on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SplitSide {
-    Left,
-    Right,
-    Up,
-    Down,
-}
+pub type SplitSide = crate::rex::RexSplitSide;
 
 /// What Muxus can ask of a host's tmux besides attaching to a pane. Each is one tmux
 /// command, run on the host.
@@ -328,42 +206,9 @@ impl Validate for TmuxAction {
 }
 
 /// The terminal an action made, ready to open (`EnvironmentActionResponse.made`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TmuxMade {
-    pub session: String,
-    pub block: Option<String>,
-    pub name: Option<String>,
-}
-
+pub type TmuxMade = crate::rex::KeptMade;
 /// What an action on a host's tmux answers (`EnvironmentActionResponse` as tmux fills it).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TmuxActionResponse {
-    pub ok: bool,
-    /// What tmux printed, trimmed; shown when it failed.
-    pub output: String,
-    /// The pane the action made.
-    pub made: Option<TmuxMade>,
-}
-
-impl TmuxActionResponse {
-    pub fn done(made: Option<TmuxMade>) -> Self {
-        Self {
-            ok: true,
-            output: String::new(),
-            made,
-        }
-    }
-
-    pub fn failed(output: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            output: output.into(),
-            made: None,
-        }
-    }
-}
+pub type TmuxActionResponse = crate::rex::KeptActionResponse;
 
 #[cfg(test)]
 mod tests {

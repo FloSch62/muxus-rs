@@ -207,6 +207,7 @@ fn drop_on(state: &mut TabsState, drag: &CanvasDrag, zone: &DropZone) {
         &[],
         &mut LaunchGuard::default(),
         Instant::now(),
+        &|profile, _| profile,
     );
 }
 
@@ -1359,6 +1360,46 @@ fn covers_only_the_panes_of_its_own_tab_view_with_a_pane_that_fills_it() {
         panic!("the place of a pane");
     };
     assert_eq!(pane_id, pane_of(&state, &a));
+    expect_whole(&state);
+}
+
+/// A host dropped on the canvas opens what new terminals are set to be, as it does from its
+/// row: whoever drops it says what that is, for each host.
+#[test]
+fn opens_each_dropped_host_as_new_terminals_are_set_to_be() {
+    use crate::features::rex::tabs::{is_rex_tab, new_kept_session};
+    use crate::hosts::ManagedHost;
+    use crate::hosts::test_support::ssh_host;
+    use muxus_core::protocol::SessionProfile;
+    use muxus_core::rex::SessionServer;
+
+    let mut state = grouped();
+    let a = open(&mut state, "a");
+    let zone = zone_at(&state, &CanvasDrag::Hosts, 0.5, 0.5).expect("a place");
+    let hosts = [
+        ManagedHost::ssh(ssh_host("web", None)),
+        ManagedHost::ssh(ssh_host("db", None)),
+    ];
+    let kept = |profile: SessionProfile, _: Option<&str>| match profile {
+        SessionProfile::Ssh(mut ssh) => {
+            ssh.environment = Some(new_kept_session(SessionServer::Rex));
+            SessionProfile::Ssh(ssh)
+        }
+        other => other,
+    };
+    drop_on_canvas(
+        &mut state,
+        &CanvasDrag::Hosts,
+        &zone,
+        &hosts,
+        &mut LaunchGuard::default(),
+        Instant::now(),
+        &kept,
+    );
+    let opened: Vec<_> = state.tabs.iter().filter(|tab| tab.id != a).collect();
+    let titles: Vec<&str> = opened.iter().map(|tab| tab.title.as_str()).collect();
+    assert_eq!(titles, ["web", "db"]);
+    assert!(opened.iter().all(|tab| is_rex_tab(tab)));
     expect_whole(&state);
 }
 

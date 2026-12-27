@@ -54,6 +54,12 @@ pub struct DragPreview {
     text: String,
 }
 
+impl DragPreview {
+    pub(crate) fn new(text: String) -> Self {
+        Self { text }
+    }
+}
+
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();

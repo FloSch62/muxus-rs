@@ -9,11 +9,12 @@ use std::time::Instant;
 
 use muxus_core::js::js_trim;
 use muxus_core::protocol::{LocalProfile, SessionProfile};
+use muxus_core::wsl::wsl_distribution_of;
 use muxus_local::profile::local_shell_launch_arguments;
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::LocalShellProfileConfig;
 
-use crate::state::session_actions::{LaunchGuard, open_local_terminal};
+use crate::state::session_actions::{AsNewTerminal, LaunchGuard, open_local_terminal};
 use crate::state::tabs::{TabsState, TerminalTab, tabs_in_order};
 use crate::state::workspace_layout::{PaneNode, PaneTool};
 
@@ -92,6 +93,25 @@ pub fn default_local_launch(prefs: &PrefsState) -> (SessionProfile, String) {
     )
 }
 
+/// `localShellSession`: what a saved shell opens. The shell itself, or, for one that stands
+/// for a WSL distribution, what `as_new` makes of it: a session of its own on the server
+/// new terminals are kept by there, called as the distribution is where the shell has no
+/// name.
+pub fn local_shell_session(
+    saved: &LocalShellProfileConfig,
+    as_new: AsNewTerminal<'_>,
+) -> (SessionProfile, String) {
+    let (shell, title) = local_shell_launch(saved);
+    let Some(distribution) = wsl_distribution_of(Some(&saved.shell), &saved.args) else {
+        return (shell, title);
+    };
+    let profile = as_new(shell.clone(), None);
+    if profile == shell {
+        return (shell, title);
+    }
+    (profile, trimmed(&saved.name).unwrap_or(distribution))
+}
+
 /// `openLocalShellProfile`: open one explicitly selected saved shell.
 pub fn open_local_shell_profile(
     tabs: &mut TabsState,
@@ -100,7 +120,21 @@ pub fn open_local_shell_profile(
     replace: Option<&str>,
     now: Instant,
 ) -> String {
-    let (profile, title) = local_shell_launch(saved);
+    open_local_shell_profile_as(tabs, guard, saved, replace, now, &|profile, _| profile)
+}
+
+/// `openLocalShellProfile` where new terminals may be sessions a server keeps: one that
+/// enters a WSL distribution opens a session Rex or tmux keeps there, where that server is
+/// in it.
+pub fn open_local_shell_profile_as(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    saved: &LocalShellProfileConfig,
+    replace: Option<&str>,
+    now: Instant,
+    as_new: AsNewTerminal<'_>,
+) -> String {
+    let (profile, title) = local_shell_session(saved, as_new);
     open_local_terminal(tabs, guard, profile, &title, replace, now)
 }
 
@@ -410,6 +444,73 @@ mod tests {
                 environment: None,
             }))
         );
+    }
+
+    #[test]
+    fn a_shell_that_stands_for_a_wsl_distribution_opens_what_new_terminals_are_there() {
+        use muxus_core::environments::{EnvironmentTarget, KeptTerminal};
+
+        let saved = |name: &str, args: &[&str]| LocalShellProfileConfig {
+            id: "ubuntu".into(),
+            name: name.into(),
+            shell: "wsl.exe".into(),
+            args: args.iter().map(|argument| argument.to_string()).collect(),
+            cwd: "C:\\work".into(),
+            startup_command: "htop".into(),
+        };
+        // The window's rule: a session of its own on the Rex server of the distribution.
+        let kept = |profile: SessionProfile, _: Option<&str>| match profile {
+            SessionProfile::Local(shell) => SessionProfile::Local(LocalProfile {
+                shell: shell.shell,
+                args: shell.args,
+                environment: Some(EnvironmentTarget::Rex(KeptTerminal {
+                    start_new: Some(true),
+                    ..KeptTerminal::default()
+                })),
+                ..LocalProfile::default()
+            }),
+            other => other,
+        };
+        let ordinary = |profile: SessionProfile, _: Option<&str>| profile;
+
+        // Left alone, it is the shell as it was saved.
+        let named = saved("Work", &["-d", "Ubuntu"]);
+        assert_eq!(
+            local_shell_session(&named, &ordinary),
+            local_shell_launch(&named)
+        );
+        // A kept session keeps the shell's name, and is called as the distribution is where
+        // the shell has none.
+        let (profile, title) = local_shell_session(&named, &kept);
+        assert_eq!(title, "Work");
+        assert!(matches!(
+            &profile,
+            SessionProfile::Local(shell) if shell.environment.is_some() && shell.cwd.is_none()
+        ));
+        assert_eq!(
+            local_shell_session(&saved(" ", &["-d", "Ubuntu"]), &kept).1,
+            "Ubuntu"
+        );
+        assert_eq!(
+            local_shell_session(&saved(" ", &["-d", "Ubuntu"]), &ordinary).1,
+            "Local"
+        );
+        // A launch that is something in a distribution, and a shell of this computer, are
+        // never asked about.
+        let root = saved("Root", &["-d", "Ubuntu", "-u", "root"]);
+        assert_eq!(local_shell_session(&root, &kept), local_shell_launch(&root));
+        let mut tabs_and_guard = fixture();
+        let id = open_local_shell_profile_as(
+            &mut tabs_and_guard.0,
+            &mut tabs_and_guard.1,
+            &named,
+            None,
+            tabs_and_guard.2.0,
+            &kept,
+        );
+        let opened = tabs_and_guard.0.tab(&id).unwrap();
+        assert_eq!(opened.title, "Work");
+        assert_eq!(opened.profile, Some(profile));
     }
 
     #[test]

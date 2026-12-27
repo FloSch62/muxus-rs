@@ -11,6 +11,9 @@
 //! - `controls`, `card`, `table`, `rows`: how the parts are drawn (`HostListControls.tsx`,
 //!   `HostCard.tsx`, `HostTable.tsx`, and the sidebar's `SessionRow.tsx`).
 //! - `dnd`: the drag (`useHostsDnd.ts`).
+//! - `kept`: what a host's line says of the servers that keep its sessions, the hosts with
+//!   kept sessions that are not saved, and the drag of a session among its neighbours
+//!   (`RunningLine`, `UnsavedRexHost`, `SessionRow.tsx`).
 
 pub mod layout;
 pub mod model;
@@ -18,9 +21,11 @@ pub mod model;
 mod card;
 mod controls;
 mod dnd;
+mod kept;
 mod rows;
 mod table;
 mod view;
 
 pub use dnd::{DraggedHosts, HostsDragPreview};
+pub use kept::{DraggedSession, UnsavedAsk};
 pub use view::{HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput};
