@@ -1927,4 +1927,75 @@ mod tests {
         let rows = split_menu_items(&state, state.tab(&web).unwrap(), false);
         assert_eq!(labels(&rows), ["Split right", "Split down"]);
     }
+
+    /// The submenu is called "New window" exactly where the tab has no tab view to move to
+    /// or to make (`views.length ? 'Tab views & windows' : 'New window'`): alone in the
+    /// window's only tab view, whatever its session is, or in a window with a strip on
+    /// every pane, which has no tab views. One more tab in its row is enough for the tab to
+    /// take a view of its own, and so is a tab view beside its own to move to.
+    #[test]
+    fn the_windows_submenu_is_named_after_tab_views_only_where_the_tab_has_one_to_go_to() {
+        let called = |state: &TabsState, id: &str| -> &'static str {
+            tab_menu(state, id, &terminal())
+                .iter()
+                .find_map(|row| match row {
+                    TabMenuRow::Submenu {
+                        menu: TabSubmenu::Windows,
+                        label,
+                        ..
+                    } => Some(*label),
+                    _ => None,
+                })
+                .expect("the submenu of windows")
+        };
+        let tmux = || {
+            profile(json!({
+                "kind": "local",
+                "environment": { "kind": "tmux", "session": "$0", "block": "%0", "name": "work" },
+            }))
+        };
+
+        // A terminal that tmux keeps, the only tab of its window.
+        let mut state = shared();
+        let work = open(&mut state, tmux(), "work");
+        assert_eq!(tab_view_items(&state, &work), []);
+        assert_eq!(called(&state, &work), "New window");
+        let rows = tab_menu(&state, &work, &terminal());
+        assert_eq!(
+            outline(submenu(&rows, TabSubmenu::Windows).unwrap()),
+            ["Move to new window", "Open in new window"]
+        );
+
+        // A second tab in the row: each can take a tab view of its own.
+        let other = open(&mut state, ssh("web-01"), "web-01");
+        for id in [&work, &other] {
+            assert_eq!(called(&state, id), "Tab views & windows");
+        }
+        assert_eq!(
+            outline(submenu(&tab_menu(&state, &work, &terminal()), TabSubmenu::Windows).unwrap()),
+            [
+                "Move to a new tab view on the left",
+                "Move to a new tab view on the right",
+                "---",
+                "Move to new window",
+                "Open in new window",
+            ]
+        );
+
+        // Each alone in a tab view of its own: there is the other view to move to.
+        assert!(state.move_tab_to_new_view(&other, &TabViewPlace::Edge(ViewSide::Right)));
+        for id in [&work, &other] {
+            assert_eq!(called(&state, id), "Tab views & windows");
+        }
+
+        // Alone again once the other is closed.
+        state.close(&other);
+        assert_eq!(called(&state, &work), "New window");
+
+        // A strip on every pane has no tab views at all.
+        let mut state = strips();
+        let one = open(&mut state, ssh("web-01"), "web-01");
+        open(&mut state, ssh("db-01"), "db-01");
+        assert_eq!(called(&state, &one), "New window");
+    }
 }
