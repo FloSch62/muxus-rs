@@ -31,7 +31,7 @@ use muxus_app::features::rex::hosts::{
     rex_record_host,
 };
 use muxus_app::features::rex::hub::{
-    DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
+    DialError, DialRequest, Dialed, Later, Outcome, RexApi, RexHub, RexHubEvent, ToastKind,
 };
 use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
 use muxus_app::features::rex::save_host::{SavingHost, SavingStep};
@@ -148,6 +148,10 @@ struct WindowApi {
 
 impl RexApi for WindowApi {
     fn sessions(&self, source: EnvironmentSource, fresh: bool) -> Later<ApiResult<KeptReading>> {
+        #[cfg(test)]
+        if let Some(reading) = stand_in::read(&source) {
+            return Box::pin(async move { reading });
+        }
         RexApi::sessions(&self.backend, source, fresh)
     }
 
@@ -1513,20 +1517,21 @@ impl AppShell {
     }
 
     /// A click on a session a server keeps, or on one terminal of it: attach to it, or go to
-    /// the tabs that show it (`openListedRexSession`).
+    /// the tabs that show it (`openListedRexSession`). The hub may read the host first, so
+    /// what opened is there once what this hands back has settled; `None` without a host of
+    /// that key.
     pub(crate) fn open_kept_session(
         &mut self,
         host_key: &str,
         session: &RexSession,
         terminal: Option<&RexTerminalInfo>,
         cx: &mut Context<Self>,
-    ) {
-        let (Some(hub), Some(host)) = (self.rex_hub(cx), self.rex_host(host_key, cx)) else {
-            return;
-        };
-        hub.update(cx, |hub, cx| {
+    ) -> Option<(EnvironmentHost, Outcome<()>)> {
+        let (hub, host) = (self.rex_hub(cx)?, self.rex_host(host_key, cx)?);
+        let opened = hub.update(cx, |hub, cx| {
             hub.open_listed_rex_session(&host, session, terminal, cx)
         });
+        Some((host, opened))
     }
 
     /// "Move up" and "Move down" of a kept session's row.
@@ -1565,7 +1570,7 @@ pub(crate) mod stand_in {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    use muxus_app::features::rex::sessions::KeptAction;
+    use muxus_app::features::rex::sessions::{KeptAction, KeptReading};
     use muxus_core::rex::KeptActionResponse;
     use muxus_session::ApiResult;
     use muxus_session::environments::EnvironmentSource;
@@ -1576,6 +1581,11 @@ pub(crate) mod stand_in {
         pub asked: Vec<(EnvironmentSource, KeptAction)>,
         /// What the next requests are answered, in order. One more is refused.
         pub answers: VecDeque<KeptActionResponse>,
+        /// What a reading of any host finds from now on. Until a test says, the hosts are
+        /// read as the backend reads them.
+        pub keeps: Option<KeptReading>,
+        /// Over which logins the hosts were read since a test said what they keep.
+        pub read: Vec<EnvironmentSource>,
     }
 
     thread_local! {
@@ -1599,6 +1609,16 @@ pub(crate) mod stand_in {
 
     pub(crate) fn with<R>(read: impl FnOnce(&mut Servers) -> R) -> R {
         SERVERS.with_borrow_mut(|servers| read(servers.as_mut().expect("a stand-in")))
+    }
+
+    /// What a reading of a host finds, which is noted; none where no test said what.
+    pub(super) fn read(source: &EnvironmentSource) -> Option<ApiResult<KeptReading>> {
+        SERVERS.with_borrow_mut(|servers| {
+            let servers = servers.as_mut()?;
+            let keeps = servers.keeps.clone()?;
+            servers.read.push(source.clone());
+            Some(Ok(keeps))
+        })
     }
 
     /// The answer to a request, which is noted; none where nothing is stood in.

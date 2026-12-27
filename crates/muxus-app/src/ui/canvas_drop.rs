@@ -9,26 +9,29 @@
 //! The rules are `muxus_app::state::canvas_drop`. A row of tabs takes what is dropped on it
 //! by its own (`ui::tab_drag`), so the canvas aims at nothing there.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use muxus_app::features::environments::model::EnvironmentHost;
 use muxus_app::features::hosts_tab::DraggedHosts;
 use muxus_app::features::notices::tab_strip::{ScreenRect, should_detach_tab_drag};
+use muxus_app::features::rex::tabs::rex_tabs;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::drop::left_to_hosts_tab;
 use muxus_app::hosts::session_row_actions::close_session_row;
 use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::canvas_drop::{
-    CanvasAim, CanvasDrag, DropOutcome, aim_canvas_drop, canvas_zone_at, drop_on_canvas,
-    offers_tab_view, settle_new_view,
+    CanvasAim, CanvasDrag, DropOutcome, NewViewHolder, aim_canvas_drop, canvas_zone_at,
+    drop_on_canvas, offers_tab_view, settle_new_view,
 };
 use muxus_app::state::pane_canvas::{EDGE_BAND, Insets, SheetPart, gutter_insets, plan_canvas};
 use muxus_app::state::tab_canvas::is_on_screen;
 use muxus_app::state::workspace_layout::{
     DropMargin, DropZone, LayoutRect, PaneDirection, ViewKind, ViewSide,
 };
+use muxus_core::rex::RexSession;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
@@ -45,7 +48,7 @@ use muxus_ui::zoom::unzoom;
 use crate::ui::features::shells;
 use crate::ui::rail::DraggedRailItem;
 use crate::ui::shell::AppShell;
-use crate::ui::sidebar::{SessionSidebar, SidebarAction};
+use crate::ui::sidebar::SessionSidebar;
 use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::strip::DraggedTab;
 use crate::ui::tab_drag::{StripAction, StripHint, window_under_pointer};
@@ -68,15 +71,20 @@ pub struct DraggedSession {
 }
 
 /// The row of a session starts a drag (`onDragStart` of `sidebar/SessionRow.tsx`): what a
-/// list of sessions puts on each of its rows.
+/// list of sessions puts on each of its rows. It is the row's one drag: the list hears of
+/// it for the order of its sessions, the window for where else it may land.
 pub(crate) fn session_row_drag(
     row: Stateful<Div>,
     node: &Arc<SessionNode>,
     cx: &mut Context<SessionSidebar>,
 ) -> Stateful<Div> {
     let list = cx.entity_id();
+    let sidebar = cx.entity().downgrade();
     let dragged = DraggedSession { node: node.clone() };
     row.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
+        let _ = sidebar.update(cx, |sidebar, cx| {
+            sidebar.session_row_picked_up(&dragged.node, cx)
+        });
         // The window the list is in hears of it.
         let shell = shells(cx)
             .into_iter()
@@ -637,7 +645,7 @@ impl AppShell {
             // No row, and nothing a pane shows, hears of a drop the canvas takes.
             self.clear_strip_aim(cx);
             cx.stop_active_drag(window);
-            self.drop_on_canvas_at(&drag, &aim, state.session.as_ref(), window, cx);
+            self.drop_on_canvas_at(&drag, &aim, state.session.as_ref(), cx);
             return;
         }
         if let Some(tab_id) = dragged
@@ -698,7 +706,6 @@ impl AppShell {
         drag: &CanvasDrag,
         aim: &CanvasAim,
         session: Option<&DraggedSession>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let hosts = match drag {
@@ -719,20 +726,20 @@ impl AppShell {
         );
         match (outcome, session) {
             (resume @ DropOutcome::Resume { .. }, Some(session)) => {
-                self.resume_dropped_session(session, resume, window, cx);
+                self.resume_dropped_session(session, resume, cx);
             }
             _ => self.tabs_changed(cx),
         }
     }
 
-    /// `resumeDroppedSession`: the listed session opens as a press on its row opens it, and
-    /// what opened has the tab view that was kept open for it, or fills the place of the tab
-    /// it was dropped on.
+    /// `resumeDroppedSession`: the listed session opens as a press on its row opens it
+    /// (`openListedRexSession`), and what opened has the tab view that was kept open for it,
+    /// or fills the place of the tab it was dropped on. The window's Rex hub opens it, and
+    /// may read the host first: where it was let go is kept until the hub is done.
     pub(crate) fn resume_dropped_session(
         &mut self,
         session: &DraggedSession,
         resume: DropOutcome,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let DropOutcome::Resume {
@@ -744,33 +751,78 @@ impl AppShell {
         else {
             return;
         };
-        // stage B: a session a server keeps is opened by the window's Rex hub, which may
-        // read its host first, so what opened is known only once the hub is done. Until
-        // what is put here waits for that, such a row opens nothing where it is let go.
-        if !matches!(session.node.row, HostSessionRow::Tab { .. }) {
-            if let Some(holder) = &holder {
-                settle_new_view(&mut self.tabs, holder);
-            }
-            return self.tabs_changed(cx);
-        }
-        let before: HashSet<String> = self.tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
-        let shows = close_session_row(&session.node);
-        let open = SidebarAction::OpenSession(session.node.clone());
-        self.on_hosts_panel_action(open, window, cx);
+        // A row with a tab in this window acts as that tab and never gets here
+        // (`session_drag_started`): what is resumed is a session a server keeps, or one
+        // terminal of it.
+        let (key, kept, terminal) = match &session.node.row {
+            HostSessionRow::KeptSession { host, session, .. } => (&host.key, session, None),
+            HostSessionRow::KeptTerminal {
+                host,
+                session,
+                terminal,
+                ..
+            } => (&host.key, session, Some(terminal)),
+            HostSessionRow::Tab { .. } => return self.dropped_session_opened(None, holder, cx),
+        };
+        let Some((host, opened)) = self.open_kept_session(key, kept, terminal, cx) else {
+            return self.dropped_session_opened(None, holder, cx);
+        };
+        let place = SessionPlace {
+            host,
+            session: kept.clone(),
+            target,
+            direction,
+            edge,
+        };
+        self.tabs_changed(cx);
+        // Also where the hub had nothing to read: the tabs it opens are in the window once
+        // it has been heard (`RexHubEvent::Tabs`), which is after this.
+        cx.spawn(async move |this, cx| {
+            // Nothing came of it where the hub is gone: only the tab view goes back.
+            let place = opened.wait().await.map(|()| place);
+            let _ = this.update(cx, |this, cx| {
+                this.dropped_session_opened(place, holder, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The hub is done with the session that was let go: what opened goes where it was let
+    /// go (the rest of `resumeDroppedSession`). `place` is `None` where nothing could open.
+    fn dropped_session_opened(
+        &mut self,
+        place: Option<SessionPlace>,
+        holder: Option<NewViewHolder>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(holder) = &holder {
             settle_new_view(&mut self.tabs, holder);
-        } else if let Some(target) = target
+        } else if let Some(place) = place
+            && let Some(target) = place.target
             && self.tabs.is_grouped()
-            && let Some(opened) = self.tabs.active_id.clone()
+            && let Some(front) = self.tabs.active_id.clone()
             // Login may have been cancelled, or the session may have ended while connecting:
             // only a tab of the session is put there.
-            && (!before.contains(&opened) || shows.contains(&opened))
-            && opened != target
+            && rex_tabs(&self.tabs.tabs, &place.host, Some(&place.session))
+                .iter()
+                .any(|tab| tab.id == front)
+            && front != target
         {
-            self.tabs.fill_pane(&opened, &target, direction, edge);
+            self.tabs
+                .fill_pane(&front, &target, place.direction, place.edge);
         }
         self.tabs_changed(cx);
     }
+}
+
+/// Where a listed session was let go, kept until the window's Rex hub has opened it.
+struct SessionPlace {
+    host: EnvironmentHost,
+    session: RexSession,
+    /// The tab it was dropped on, whose place what opened fills.
+    target: Option<String>,
+    direction: Option<PaneDirection>,
+    edge: bool,
 }
 
 impl AppShell {

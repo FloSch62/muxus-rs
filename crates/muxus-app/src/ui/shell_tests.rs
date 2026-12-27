@@ -4631,8 +4631,8 @@ mod new_tab_page {
 mod drops {
     use gpui::{Modifiers, MouseButton, VisualTestContext};
     use muxus_app::features::tmux::records::ListedHost;
-    use muxus_app::hosts::ManagedHost;
     use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
+    use muxus_app::hosts::{ManagedHost, RowNode};
     use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
     use muxus_app::sidebar::row_style::{TREE_ROW_HEIGHT, TREE_ROW_PITCH};
     use muxus_app::state::pane_canvas::plan_canvas;
@@ -4643,7 +4643,6 @@ mod drops {
     use muxus_app::state::workspace_layout::{
         DropZone, PaneDirection, PaneTool, ViewKind, ViewSide,
     };
-    use muxus_core::tmux::TmuxSession;
     use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
 
     use super::*;
@@ -5656,55 +5655,275 @@ mod drops {
         assert_eq!(in_view(&window, cx), [(a, 0., 0.), (b, 0.5, 0.)]);
     }
 
+    /// A window of 1200 by 800 whose servers are stood in, with the host "box" in its Hosts
+    /// panel: two tabs of it that connect nowhere, the first of which counts as connected so
+    /// that the host can be read over it, and the sessions "work" and "play" its Rex server
+    /// keeps. The tabs, and the rows of the two sessions.
+    fn kept_drop_window(
+        fx: &Fixture,
+        cx: &mut TestAppContext,
+    ) -> (
+        WindowHandle<AppShell>,
+        crate::ui::rex::stand_in::StoodIn,
+        [String; 2],
+    ) {
+        use muxus_app::features::rex::sessions::KeptReading;
+        use muxus_app::state::tabs::{TabPatch, TabStatus};
+        let (window, stood_in) = super::rex::kept_window(fx, cx);
+        wait_until(
+            cx,
+            Duration::from_secs(20),
+            "the first list of hosts",
+            |cx| {
+                cx.run_until_parked();
+                window
+                    .update(cx, |shell, _, _| shell.panels.catalog_loaded)
+                    .unwrap()
+            },
+        );
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        window
+            .update(cx, |shell, _, cx| {
+                let mut catalog = Catalog::default();
+                catalog.ssh.hosts = vec![ssh_entry("box")];
+                shell.set_catalog(catalog, cx);
+            })
+            .unwrap();
+        let tabs: [String; 2] = idle_tabs(&window, cx);
+        // A terminal that mounts without a session marks its tab as closed, once: the first
+        // tab is connected from here on.
+        window
+            .update(cx, |shell, _, cx| {
+                let connected = TabPatch {
+                    status: Some(TabStatus::Connected),
+                    conn_id: Some(Some("connection-box".into())),
+                    ..TabPatch::default()
+                };
+                shell.tabs.update(&tabs[0], connected);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        crate::ui::rex::stand_in::with(|servers| {
+            servers.keeps = Some(KeptReading {
+                rex: muxus_core::rex::RexReadingResponse {
+                    environment: Some(super::rex::rex_with(&["work", "play"])),
+                    problem: None,
+                },
+                ..KeptReading::default()
+            });
+        });
+        (window, stood_in, tabs)
+    }
+
+    /// The rows of the sessions a server keeps, as the Hosts panel lists them: the key of
+    /// each row and the name of its session.
+    fn kept_rows(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, String)> {
+        frames(window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                let rows = &shell.sidebar.read(cx).rows;
+                rows.iter()
+                    .filter_map(|row| match &row.node {
+                        RowNode::Session(node)
+                            if matches!(node.row, HostSessionRow::KeptSession { .. }) =>
+                        {
+                            Some((row.key.clone(), node.label.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// The tabs attached to a terminal a server keeps, by the session each shows.
+    fn kept_tabs(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, String)> {
+        window
+            .update(cx, |shell, _, _| {
+                let kept = |tab: &muxus_app::state::tabs::TerminalTab| {
+                    let kept = muxus_app::state::tab_groups::kept_session(tab.profile.as_ref())?;
+                    Some((kept.session?, tab.id.clone()))
+                };
+                shell.tabs.tabs.iter().filter_map(kept).collect()
+            })
+            .unwrap()
+    }
+
     /// `resumeDroppedSession`: a session a server keeps, let go on the middle of a tab, opens
-    /// as a press on its row opens it, and what opened is shown at that tab's right.
-    // stage B: the window's Rex hub opens a listed session, and what is put where the row was
-    // let go has to wait for it (`AppShell::resume_dropped_session`).
+    /// as a press on its row opens it, and what opened is shown at that tab's right. The
+    /// window's Rex hub reads a host it has not read yet before it opens anything of it, so
+    /// the place is kept until the hub is done.
     #[gpui::test]
-    #[ignore = "a kept session's row opens nothing on the panes until it waits for the Rex hub"]
     fn a_listed_session_is_put_where_it_is_let_go_once_it_opened(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = drop_window(&fx, cx);
-        let [a, b, c] = idle_tabs(&window, cx);
-        // The session is shown by the tab "a" here, so opening it goes to that tab.
+        let (window, _stood_in, [b, c]) = kept_drop_window(&fx, cx);
+        let rex = super::rex::rex_with(&["work"]);
         let node = Arc::new(SessionNode {
             key: "kept".into(),
-            host_key: "ssh:box".into(),
+            host_key: super::rex::KEPT_HOST.into(),
             label: "work".into(),
             row: HostSessionRow::KeptSession {
-                host: ListedHost::default(),
-                session: TmuxSession {
-                    id: "work".into(),
-                    label: "work".into(),
-                    server: None,
-                    active_window: None,
-                    windows: Vec::new(),
+                host: ListedHost {
+                    key: super::rex::KEPT_HOST.into(),
+                    ..ListedHost::default()
                 },
+                session: rex.sessions[0].clone(),
                 terminals: Vec::new(),
-                tab_ids: vec![a.clone()],
+                tab_ids: Vec::new(),
                 fallback_tab_ids: Vec::new(),
-                live: true,
+                live: false,
                 current: false,
             },
             children: Vec::new(),
         });
-        let onto = tab_bounds(&window, &b, cx).center();
+        let onto = tab_bounds(&window, &c, cx).center();
         window
-            .update(cx, |shell, window, cx| {
+            .update(cx, |shell, _, cx| {
                 let pane = shell.tabs.tab(&c).unwrap().pane_id.clone();
                 let session = DraggedSession { node };
-                shell.drop_session_on_strip(&pane, &session, onto, window, cx);
+                shell.drop_session_on_strip(&pane, &session, onto, cx);
+                // Nothing is open yet: the hub reads the host first.
+                assert_eq!(shell.tabs.tabs.len(), 2);
             })
             .unwrap();
         frames(&window, cx);
-        // What opened is the tab in front: the one that shows the session, or one that
-        // attached to it.
-        let opened = window
+        let read = crate::ui::rex::stand_in::with(|servers| servers.read.clone());
+        assert!(
+            read.contains(&muxus_session::environments::EnvironmentSource::ssh(
+                "connection-box"
+            )),
+            "{read:?}"
+        );
+        let opened = kept_tabs(&window, cx);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        let (session, opened) = opened[0].clone();
+        assert_eq!(session, "session:work");
+        let front = window
             .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap();
+        assert_eq!(front.as_deref(), Some(opened.as_str()));
+        assert_eq!(in_view(&window, cx), [(c, 0., 0.), (opened, 0.5, 0.)]);
+        let _ = b;
+    }
+
+    /// `sidebar/SessionRow.tsx`: the row of a session a server keeps has one drag. Let go on
+    /// a row of the same host, the session is put there among its neighbours; let go on a
+    /// row of tabs or on the canvas, it leaves the list and opens there.
+    #[gpui::test]
+    fn the_row_of_a_kept_session_is_put_in_order_or_opens_where_it_leaves_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in, [_, c]) = kept_drop_window(&fx, cx);
+        let stored = super::rex::stored_rex_host_with(&["work", "play"]);
+        let hub = window
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
             .unwrap()
-            .expect("a tab in front");
-        assert!(opened != b && opened != c, "a tab of the session");
-        assert_eq!(in_view(&window, cx), [(b, 0., 0.), (opened, 0.5, 0.)]);
+            .expect("a hub");
+        wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+            cx.run_until_parked();
+            hub.read_with(cx, |hub, _| hub.loaded())
+        });
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+        let rows = kept_rows(&window, cx);
+        let names: Vec<&str> = rows.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["work", "play"]);
+        let row = |name: &str, rows: &[(String, String)]| {
+            let found = rows.iter().find(|(_, label)| label == name);
+            found.expect("the row").0.clone()
+        };
+
+        // Among its neighbours: over the upper half of the session before it, it goes there.
+        let (work, play) = (row("work", &rows), row("play", &rows));
+        let upper = tree_row(&window, &work, cx) - point(px(0.), px(8.));
+        carry(&window, tree_row(&window, &play, cx), upper, cx);
+        let aimed = window
+            .update(cx, |shell, _, cx| {
+                shell.sidebar.read(cx).kept.drag.target.clone()
+            })
+            .unwrap()
+            .expect("a place among the sessions");
+        assert_eq!(
+            (aimed.session.as_str(), aimed.edge),
+            ("session:work", Edge::Before)
+        );
+        assert_eq!(
+            aim(&window, cx),
+            None,
+            "the canvas takes nothing over the list"
+        );
+        release(&window, upper, cx);
+        let rows = kept_rows(&window, cx);
+        let names: Vec<&str> = rows.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["play", "work"]);
+        assert_eq!(kept_tabs(&window, cx), []);
+
+        // Out of the list, onto the middle of a tab: the session opens at that tab's right.
+        let onto = tab_bounds(&window, &c, cx).center();
+        carry(
+            &window,
+            tree_row(&window, &row("work", &rows), cx),
+            onto,
+            cx,
+        );
+        release(&window, onto, cx);
+        let opened = kept_tabs(&window, cx);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        let (session, work_tab) = opened[0].clone();
+        assert_eq!(session, "session:work");
+        assert_eq!(
+            in_view(&window, cx),
+            [(c.clone(), 0., 0.), (work_tab.clone(), 0.5, 0.)]
+        );
+        let left = window
+            .update(cx, |shell, _, cx| shell.sidebar.read(cx).kept.drag.clone())
+            .unwrap();
+        assert_eq!(
+            left,
+            Default::default(),
+            "nothing of the drag is left in the list"
+        );
+
+        // And onto the canvas, where it is named and lands as anything dragged there does.
+        let rows = kept_rows(&window, cx);
+        let below = canvas_at(&window, 0.25, 0.9, cx);
+        carry(
+            &window,
+            tree_row(&window, &row("play", &rows), cx),
+            below,
+            cx,
+        );
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Down,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Resume session"));
+        release(&window, below, cx);
+        let opened = kept_tabs(&window, cx);
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        let play_tab = opened
+            .iter()
+            .find(|(session, _)| session == "session:play")
+            .expect("the tab of the other session")
+            .1
+            .clone();
+        assert_eq!(
+            in_view(&window, cx),
+            [(c, 0., 0.), (play_tab, 0., 0.5), (work_tab, 0.5, 0.)]
+        );
     }
 
     /// `focusActiveTab` and the end of a drag: the press that picked a tab up took the
@@ -6484,7 +6703,7 @@ mod rex {
     use super::*;
     use crate::ui::rex::stand_in::{self, StoodIn};
 
-    const KEPT_HOST: &str = "ssh:box";
+    pub(super) const KEPT_HOST: &str = "ssh:box";
 
     /// What a hub keeps of a host its Rex server was read on, with one session, as it is stored.
     fn stored_rex_host() -> String {
@@ -6492,7 +6711,7 @@ mod rex {
     }
 
     /// A Rex server that runs and keeps these sessions, each of one terminal.
-    fn rex_with(sessions: &[&str]) -> muxus_core::rex::RexEnvironment {
+    pub(super) fn rex_with(sessions: &[&str]) -> muxus_core::rex::RexEnvironment {
         let sessions = sessions
             .iter()
             .map(|name| {
@@ -6517,7 +6736,7 @@ mod rex {
     }
 
     /// The same host with these sessions.
-    fn stored_rex_host_with(sessions: &[&str]) -> String {
+    pub(super) fn stored_rex_host_with(sessions: &[&str]) -> String {
         use muxus_app::features::environments::model::EnvironmentHost;
         use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
         let host = EnvironmentHost {
@@ -6949,7 +7168,10 @@ mod rex {
 
     /// A main window on the fixture's backend that starts no terminal, with its servers
     /// stood in for as long as the test holds on to the second part.
-    fn kept_window(fx: &Fixture, cx: &mut TestAppContext) -> (WindowHandle<AppShell>, StoodIn) {
+    pub(super) fn kept_window(
+        fx: &Fixture,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<AppShell>, StoodIn) {
         allow_backend_threads(cx);
         let backend = fx.backend.clone();
         cx.update(|cx| {

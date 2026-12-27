@@ -54,12 +54,6 @@ pub struct DragPreview {
     text: String,
 }
 
-impl DragPreview {
-    pub(crate) fn new(text: String) -> Self {
-        Self { text }
-    }
-}
-
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -188,22 +182,8 @@ impl SessionSidebar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<muxus_ui::gpui_kit::Div> {
-        // The row of a session leaves the list for a row of tabs or a pane, whatever the
-        // order of the hosts (`ui::canvas_drop`).
-        let element = match self.rows.get(index).map(|row| &row.node) {
-            // A session a server keeps is dragged among its neighbours, which its row starts
-            // (`with_session_drag`): one row starts one drag.
-            // stage B: the row of a kept session leaves the list for the panes as well.
-            Some(RowNode::Session(node))
-                if !matches!(
-                    node.row,
-                    muxus_app::hosts::sidebar_sessions::HostSessionRow::KeptSession { .. }
-                ) =>
-            {
-                crate::ui::canvas_drop::session_row_drag(element, node, cx)
-            }
-            _ => element,
-        };
+        // The row of a session starts its own drag, whatever the order of the hosts
+        // (`with_session_drag`).
         if !self.reorder_enabled() {
             return element;
         }

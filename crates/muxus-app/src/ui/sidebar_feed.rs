@@ -323,13 +323,15 @@ impl AppShell {
                 // A session a server keeps, or one terminal of it: the window's Rex hub
                 // attaches to it, or brings the tabs that show it to the front.
                 SessionRowOpening::KeptSession { host, session } => {
-                    self.open_kept_session(&host.key, session, None, cx)
+                    self.open_kept_session(&host.key, session, None, cx);
                 }
                 SessionRowOpening::KeptTerminal {
                     host,
                     session,
                     terminal,
-                } => self.open_kept_session(&host.key, session, Some(terminal), cx),
+                } => {
+                    self.open_kept_session(&host.key, session, Some(terminal), cx);
+                }
             },
             SidebarAction::CloseSession(node) => {
                 self.request_close_tabs(close_session_row(&node), window, cx);

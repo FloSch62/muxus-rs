@@ -794,7 +794,6 @@ impl AppShell {
         pane_id: &str,
         session: &DraggedSession,
         position: Point<Pixels>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let target = self.opening_target(pane_id, position);
@@ -809,7 +808,7 @@ impl AppShell {
             edge: false,
             holder: None,
         };
-        self.resume_dropped_session(session, resume, window, cx);
+        self.resume_dropped_session(session, resume, cx);
     }
 
     /// What of a row a tool of the rail is over (`closest('[data-muxus-tab],
@@ -1098,7 +1097,7 @@ impl AppShell {
                     match this.tab_motion.let_go.take() {
                         Some(tab) => this.drop_tab_at(&tab, &on_session, position, cx),
                         None => {
-                            this.drop_session_on_strip(&on_session, dragged, position, window, cx);
+                            this.drop_session_on_strip(&on_session, dragged, position, cx);
                         }
                     }
                 }),
