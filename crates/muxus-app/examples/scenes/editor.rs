@@ -197,6 +197,25 @@ fn sr_inventory() -> Value {
     ])
 }
 
+/// The blocks of the config in braces: the line that opens each, the line that closes it,
+/// and how deep it is.
+fn sr_blocks() -> Vec<(usize, usize, usize)> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut blocks = Vec::new();
+    for (line, content) in SR_CONFIG.lines().enumerate() {
+        let content = content.trim();
+        if content.ends_with('{') {
+            open.push(line);
+        } else if content == "}"
+            && let Some(start) = open.pop()
+        {
+            blocks.push((start, line, open.len()));
+        }
+    }
+    blocks.sort();
+    blocks
+}
+
 /// What the stand-in tells of the word at `position`, as srpls words it.
 fn sr_hover(position: SrPosition) -> Value {
     let Some(line) = SR_CONFIG.lines().nth(position.line as usize) else {
@@ -255,6 +274,13 @@ fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
                     {"line": sr_line("vprn \"red\""), "path": "/configure service vprn \"red\""}
                 ]),
                 SrLanguageCall::Hover { position, .. } => sr_hover(position),
+                // srpls ends a block on the line of its closing brace.
+                SrLanguageCall::Folding { .. } => Value::Array(
+                    sr_blocks()
+                        .into_iter()
+                        .map(|(start, end, _)| json!({"startLine": start, "endLine": end}))
+                        .collect(),
+                ),
                 SrLanguageCall::Versions { .. } => json!({
                     "available": ["25.10.R1", "25.7.R2", "25.3.R3", "24.10.R6"],
                     "installed": ["25.10.R1"]

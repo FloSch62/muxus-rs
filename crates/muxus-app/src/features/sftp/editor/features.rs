@@ -145,6 +145,27 @@ impl DocumentFeatures {
         self.probe.borrow().version() != self.analyzed_version
     }
 
+    /// The blocks a language server says fold in `editor`'s text, each as its first line
+    /// and the last line it hides; `None` when the highlighter's own folds count again.
+    pub fn set_server_folds(
+        &self,
+        folds: Option<Vec<(usize, usize)>>,
+        editor: &Entity<EditorState>,
+        cx: &mut App,
+    ) {
+        self.probe.borrow_mut().set_folds(folds);
+        let probe = self.probe.clone();
+        editor.update(cx, |state, cx| {
+            let folds = probe.borrow().fold_ranges(state.text());
+            state.apply_highlighter_fold_candidates(folds, cx);
+        });
+    }
+
+    /// The blocks that fold by a language server's word, where they are now.
+    pub fn server_folds(&self) -> Option<Vec<(usize, usize)>> {
+        self.probe.borrow().folds().map(<[_]>::to_vec)
+    }
+
     /// The probe of the editor's highlighter and the parse the markers come from.
     pub fn probe(&self) -> (SharedProbe, u64) {
         (self.probe.clone(), self.analyzed_version)

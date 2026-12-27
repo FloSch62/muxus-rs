@@ -535,7 +535,8 @@ fn an_sr_config_is_checked_by_its_language_server(cx: &mut TestAppContext) {
         "the config to be sent to its language server",
         |_| !line.sent.borrow().is_empty(),
     );
-    // The file, and at once the question for the colors srpls knows.
+    // The file, and at once the questions for the colors srpls knows, for the blocks that
+    // fold and for the outline.
     assert_eq!(
         line.take_sent(),
         [
@@ -547,6 +548,14 @@ fn an_sr_config_is_checked_by_its_language_server(cx: &mut TestAppContext) {
             SrLanguageClientMessage::Call {
                 id: 1,
                 call: SrLanguageCall::SemanticTokens { doc: DOC.into() },
+            },
+            SrLanguageClientMessage::Call {
+                id: 2,
+                call: SrLanguageCall::Folding { doc: DOC.into() },
+            },
+            SrLanguageClientMessage::Call {
+                id: 3,
+                call: SrLanguageCall::Symbols { doc: DOC.into() },
             }
         ]
     );
@@ -800,4 +809,138 @@ fn problems_of_srpls_keep_their_severity_down_to_the_hint(cx: &mut TestAppContex
     cx.simulate_keystrokes(window.into(), "right");
     cx.run_until_parked();
     assert_eq!(hover_lines(window, cx), None);
+}
+
+/// The answer to the newest call `wanted` picks, or a panic.
+fn answer(line: &FakeLine, wanted: impl Fn(&SrLanguageCall) -> bool, result: serde_json::Value) {
+    let id = line
+        .sent
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            SrLanguageClientMessage::Call { id, call } if wanted(call) => Some(*id),
+            _ => None,
+        })
+        .expect("the call was sent");
+    tell(
+        line,
+        serde_json::json!({"op": "result", "id": id, "result": result}),
+    );
+}
+
+fn is_folding(call: &SrLanguageCall) -> bool {
+    matches!(call, SrLanguageCall::Folding { .. })
+}
+
+/// An SR config folds by the blocks srpls names and by nothing else: there is no fold
+/// before the answer, a block hides its lines down to its closing brace (Monaco hides a
+/// region's last line), the blocks keep their lines through an edit, and the server is
+/// asked again 200 ms after it.
+#[gpui::test]
+fn an_sr_config_folds_by_the_blocks_srpls_names(cx: &mut TestAppContext) {
+    const CONFIG: &str = "# TiMOS\nconfigure {\n    port 1/1/c1 {\n        admin-state enable\n        ethernet {\n            mode network\n        }\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    let folds = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).folds(cx))
+            .unwrap()
+    };
+    let hidden = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).hidden_lines(cx))
+            .unwrap()
+    };
+    // The indentation folds nothing here: srpls is the one that says.
+    assert_eq!(folds(cx), Vec::<(usize, usize)>::new());
+    answer(
+        &line,
+        is_folding,
+        serde_json::json!([
+            {"startLine": 1, "endLine": 8},
+            {"startLine": 2, "endLine": 7},
+            {"startLine": 4, "endLine": 6},
+            // Not blocks: one line, and one past the end of the text.
+            {"startLine": 3, "endLine": 3},
+            {"startLine": 5, "endLine": 40}
+        ]),
+    );
+    cx.run_until_parked();
+    assert_eq!(folds(cx), [(1, 8), (2, 7), (4, 6)]);
+
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.set_folded(2, true, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(hidden(cx), [3, 4, 5, 6, 7]);
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.set_folded(2, false, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(hidden(cx), Vec::<usize>::new());
+
+    // A line typed above: the blocks are a line further down at once, before srpls is
+    // asked.
+    line.take_sent();
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    assert_eq!(front_text(window, cx).unwrap(), format!("\n{CONFIG}"));
+    assert_eq!(folds(cx), [(2, 9), (3, 8), (5, 7)]);
+    assert!(!line.take_sent().iter().any(
+        |message| matches!(message, SrLanguageClientMessage::Call { call, .. } if is_folding(call))
+    ));
+    pass(cx, 200);
+    assert!(line.sent.borrow().iter().any(
+        |message| matches!(message, SrLanguageClientMessage::Call { call, .. } if is_folding(call))
+    ));
+    // Its answer is what counts from then on.
+    answer(
+        &line,
+        is_folding,
+        serde_json::json!([{"startLine": 2, "endLine": 9}]),
+    );
+    cx.run_until_parked();
+    assert_eq!(folds(cx), [(2, 9)]);
+}
+
+/// A plain text file folds by its indentation as Monaco folds it: a block hides its last
+/// line and the blank lines after it.
+#[gpui::test]
+fn a_text_file_folds_by_its_indentation(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "a\n  b\n  c\n\nd\n  e\n").unwrap();
+    });
+    let (window, _) = open_files(&fx, &["/notes.txt"], |_| {}, cx);
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).is_some_and(|text| !text.is_empty())
+    });
+    cx.run_until_parked();
+    let folds = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).folds(cx))
+        .unwrap();
+    assert_eq!(folds, [(0, 3), (4, 6)]);
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.set_folded(0, true, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let hidden = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).hidden_lines(cx))
+        .unwrap();
+    assert_eq!(hidden, [1, 2, 3]);
 }

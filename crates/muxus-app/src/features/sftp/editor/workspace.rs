@@ -728,6 +728,44 @@ impl RemoteEditorWorkspace {
         self.documents.get(self.options.active_path.as_ref()?)
     }
 
+    /// The lines of the file in front that fold, each with the last line it hides.
+    pub fn folds(&self, cx: &App) -> Vec<(usize, usize)> {
+        self.front_document()
+            .map(|document| {
+                let state = document.editor.read(cx);
+                // The editor hides the lines between a candidate's two ends.
+                state
+                    .fold_candidates()
+                    .iter()
+                    .map(|fold| (fold.start_line, fold.end_line - 1))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Fold or unfold the block that starts on `line` of the file in front, as a click on
+    /// its chevron does.
+    pub fn set_folded(&mut self, line: usize, folded: bool, cx: &mut Context<Self>) {
+        if let Some(document) = self.front_document() {
+            document.editor.update(cx, |state, cx| {
+                state.set_folded(line, folded, cx);
+            });
+        }
+    }
+
+    /// The lines of the file in front that folds hide.
+    pub fn hidden_lines(&self, cx: &App) -> Vec<usize> {
+        self.front_document()
+            .map(|document| {
+                let state = document.editor.read(cx);
+                let map = state.display_map();
+                (0..state.text().lines_len())
+                    .filter(|line| map.is_buffer_line_hidden(*line))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The cursor's byte offset in the file in front.
     pub fn cursor_offset(&self, cx: &App) -> Option<usize> {
         let document = self.documents.get(self.options.active_path.as_ref()?)?;
@@ -1120,7 +1158,24 @@ impl RemoteEditorWorkspace {
             },
             ..base
         };
-        editor.update(cx, |state, _| {
+        let widgets = super::palette::WidgetColors::for_theme(app);
+        editor.update(cx, |state, cx| {
+            // A folded line as Monaco marks it (`foldingHighlight`): tinted across the
+            // editor, with "⋯" after its text that unfolds it.
+            state.set_fold_background(Some(widgets.fold_background), cx);
+            let ink = widgets.fold_placeholder;
+            state.set_fold_placeholder_renderer(
+                Some(Rc::new(move |_| {
+                    div()
+                        .mx(px(2.6))
+                        .font_family(fonts::MONO)
+                        .text_size(px(13.))
+                        .text_color(ink)
+                        .child("\u{22ef}")
+                        .into_any_element()
+                })),
+                cx,
+            );
             state.set_editor_style(style);
             // Monaco: 12px above the first line, line numbers ending 54px in
             // and the text starting 25px after them; the engine keeps 24px

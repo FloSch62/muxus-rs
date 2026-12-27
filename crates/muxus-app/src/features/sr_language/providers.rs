@@ -386,6 +386,86 @@ pub fn token_ranges(answer: &Value, text: &Rope) -> Vec<(Range<usize>, usize)> {
     found
 }
 
+/// How long after a change the folds and the outline are asked for again (Monaco waits at
+/// least this long before it asks a folding provider).
+pub const STRUCTURE_DELAY: Duration = Duration::from_millis(200);
+/// The most folds a file has (Monaco's `foldingMaximumRegions`).
+const MAX_FOLDS: usize = 5_000;
+
+/// The blocks srpls says fold (`folding`), each as its first line and the last line it
+/// hides, in a text of `line_count` lines. Kept as Monaco keeps a folding provider's answer
+/// (`syntaxRangeProvider.ts`): a range needs a line to hide and has to lie in the text, of
+/// two that start on one line the first counts, and past the limit the deepest go.
+pub fn fold_lines(answer: &Value, line_count: usize) -> Vec<(usize, usize)> {
+    let line = |range: &Value, key: &str| range.get(key).and_then(Value::as_u64);
+    let mut ranges: Vec<(usize, usize)> = answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|range| {
+            let start = line(range, "startLine")? as usize;
+            let end = line(range, "endLine")? as usize;
+            (end > start && end < line_count).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_by_key(|(start, _)| *start);
+    // The blocks around the one last kept, the innermost last.
+    let mut around: Vec<(usize, usize)> = Vec::new();
+    let mut top: Option<(usize, usize)> = None;
+    let mut kept: Vec<((usize, usize), usize)> = Vec::new();
+    for entry in ranges {
+        match top {
+            None => {}
+            Some(block) if entry.0 <= block.0 => continue,
+            Some(block) if entry.1 <= block.1 => around.push(block),
+            Some(block) if entry.0 > block.1 => {
+                while around.last().is_some_and(|outer| entry.0 > outer.1) {
+                    around.pop();
+                }
+            }
+            // It starts inside the block and ends after it: kept beside it.
+            Some(_) => {
+                kept.push((entry, around.len()));
+                continue;
+            }
+        }
+        top = Some(entry);
+        kept.push((entry, around.len()));
+    }
+    if kept.len() > MAX_FOLDS {
+        // As many whole levels as fit, and of the next the first ones.
+        let mut levels: Vec<usize> = Vec::new();
+        for (_, level) in &kept {
+            if levels.len() <= *level {
+                levels.resize(level + 1, 0);
+            }
+            levels[*level] += 1;
+        }
+        let (mut entries, mut last_level) = (0, levels.len());
+        for (level, count) in levels.iter().enumerate() {
+            if entries + count > MAX_FOLDS {
+                last_level = level;
+                break;
+            }
+            entries += count;
+        }
+        kept.retain(|(_, level)| {
+            *level < last_level
+                || (*level == last_level && {
+                    entries += 1;
+                    entries <= MAX_FOLDS
+                })
+        });
+    }
+    kept.into_iter().map(|(range, _)| range).collect()
+}
+
+/// One of the two answers about a config's structure.
+pub enum SrStructure {
+    Folding(Option<Value>),
+    Symbols(Option<Value>),
+}
+
 /// One SR config file open in an editor, mirrored to its language server.
 pub struct SrDocument {
     pub doc: String,
@@ -397,6 +477,7 @@ pub struct SrDocument {
     snippets: Rc<RefCell<Vec<Snippet>>>,
     tokens: RefCell<Option<TextDecorationCollection>>,
     token_task: RefCell<Option<Task<()>>>,
+    structure_task: RefCell<Option<Task<()>>>,
 }
 
 impl SrDocument {
@@ -424,6 +505,7 @@ impl SrDocument {
             snippets: Rc::default(),
             tokens: RefCell::new(None),
             token_task: RefCell::new(None),
+            structure_task: RefCell::new(None),
         });
         editor.update(cx, |state, _| {
             let lsp = state.lsp_mut();
@@ -441,6 +523,7 @@ impl SrDocument {
             lsp.hover_provider = None;
         });
         self.token_task.take();
+        self.structure_task.take();
         if let Some(tokens) = self.tokens.take() {
             tokens.clear(cx);
         }
@@ -481,6 +564,32 @@ impl SrDocument {
         let doc = self.doc.clone();
         self.store
             .update(cx, |store, cx| store.ask(&doc, call(doc.clone()), cx))
+    }
+
+    /// Ask what folds in the file (`folding`) and what its outline is (`symbols`), `delay`
+    /// from now; a later call takes this one's place. `tell` hears each answer as it comes,
+    /// as srpls gave it or none.
+    pub fn structure(
+        self: &Rc<Self>,
+        delay: Duration,
+        cx: &mut App,
+        tell: impl Fn(SrStructure, &mut App) + 'static,
+    ) {
+        let this = self.clone();
+        let task = cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let (folding, symbols) = cx.update(|cx| {
+                (
+                    this.ask(|doc| SrLanguageCall::Folding { doc }, cx),
+                    this.ask(|doc| SrLanguageCall::Symbols { doc }, cx),
+                )
+            });
+            let folding = folding.await;
+            cx.update(|cx| tell(SrStructure::Folding(folding), cx));
+            let symbols = symbols.await;
+            cx.update(|cx| tell(SrStructure::Symbols(symbols), cx));
+        });
+        *self.structure_task.borrow_mut() = Some(task);
     }
 
     /// Ask for the highlighting only the YANG models know and lay it over the grammar's,
@@ -588,6 +697,41 @@ mod tests {
 
     fn at(line: u32, character: u32) -> SrPosition {
         SrPosition { line, character }
+    }
+
+    /// What Monaco keeps of a folding provider's answer (`sanitizeRanges`).
+    #[test]
+    fn folds_are_the_blocks_srpls_names() {
+        let folds = |ranges: &[(i64, i64)], lines| {
+            let answer: Vec<Value> = ranges
+                .iter()
+                .map(|(start, end)| json!({"startLine": start, "endLine": end}))
+                .collect();
+            fold_lines(&Value::Array(answer), lines)
+        };
+        // srpls 0.1.8 for a config of nine lines: the closing brace is a block's last line.
+        assert_eq!(folds(&[(1, 7), (2, 6)], 9), [(1, 7), (2, 6)]);
+        // In any order; one line folds nothing; a block past the text's end is not one.
+        assert_eq!(
+            folds(&[(4, 4), (2, 3), (0, 5), (6, 9), (7, 8)], 9),
+            [(0, 5), (2, 3), (7, 8)]
+        );
+        // Of two that start on one line the first counts; one that ends after the block it
+        // starts in is kept beside it.
+        assert_eq!(folds(&[(1, 4), (1, 6), (3, 6)], 9), [(1, 4), (3, 6)]);
+        assert_eq!(
+            folds(&[(0, 3), (5, 8), (6, 7)], 9),
+            [(0, 3), (5, 8), (6, 7)]
+        );
+        // No answer, no folds.
+        assert_eq!(fold_lines(&Value::Null, 9), Vec::<(usize, usize)>::new());
+        // Past Monaco's limit the deepest blocks go first.
+        let mut many: Vec<(i64, i64)> = vec![(0, 20_001)];
+        many.extend((0..5_000).map(|block| (1 + block * 4, 3 + block * 4)));
+        many.extend((0..5_000).map(|block| (2 + block * 4, 3 + block * 4)));
+        let kept = folds(&many, 20_003);
+        assert_eq!(kept.len(), 5_000);
+        assert_eq!(kept[..3], [(0, 20_001), (1, 3), (5, 7)]);
     }
 
     #[test]

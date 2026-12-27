@@ -17,7 +17,9 @@ use super::*;
 use crate::features::settings::{SettingsSection, SettingsTarget, open_settings_window};
 use crate::features::sr_language::connection::{self, SrLanguageEvent, SrLanguageStore};
 use crate::features::sr_language::goto_path::{self, PathEntry};
-use crate::features::sr_language::providers::{self, SrDocument, TOKENS_DELAY};
+use crate::features::sr_language::providers::{
+    self, STRUCTURE_DELAY, SrDocument, SrStructure, TOKENS_DELAY,
+};
 use crate::features::sr_language::status::{Tone, model_download, release_choices, summarize};
 use crate::features::sr_language::tree;
 
@@ -62,6 +64,9 @@ pub(super) struct SrUi {
     tree_open: bool,
     tree: Option<TreeState>,
     goto: Option<GotoPath>,
+    /// The configs srpls gave no folds and no outline for when it was asked: it is asked
+    /// again once their server runs.
+    unanswered: HashSet<String>,
     /// Whether SR configs were checked when the files were last looked at.
     enabled: Option<bool>,
 }
@@ -116,7 +121,58 @@ impl RemoteEditorWorkspace {
             sr.set_indent(document.tab_size, document.hard_tabs);
             sr.color(&document.editor, styles, Duration::ZERO, cx);
             document.sr = Some(sr);
+            self.sr_structure_load(path, Duration::ZERO, cx);
+        } else {
+            // The folds are the highlighter's again.
+            document
+                .features
+                .set_server_folds(None, &document.editor, cx);
         }
+    }
+
+    /// Ask srpls what folds in the config of `path` and what its outline is, `delay` from
+    /// now.
+    fn sr_structure_load(&mut self, path: &str, delay: Duration, cx: &mut Context<Self>) {
+        let Some(sr) = self
+            .documents
+            .get(path)
+            .and_then(|document| document.sr.clone())
+        else {
+            return;
+        };
+        let (this, path) = (cx.weak_entity(), path.to_string());
+        sr.structure(delay, cx, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.sr_structure(&path, answer, cx);
+            });
+        });
+    }
+
+    /// What srpls answered: the config folds by its blocks, as Monaco folds by a folding
+    /// provider's answer and by nothing else.
+    fn sr_structure(&mut self, path: &str, answer: SrStructure, cx: &mut Context<Self>) {
+        let Some(document) = self.documents.get(path) else {
+            return;
+        };
+        if document.sr.is_none() {
+            return;
+        }
+        match answer {
+            SrStructure::Folding(folding) => {
+                if folding.is_none() {
+                    self.sr_ui.unanswered.insert(path.to_string());
+                } else {
+                    self.sr_ui.unanswered.remove(path);
+                }
+                let lines = document.editor.read(cx).text().lines_len();
+                let folds = providers::fold_lines(&folding.unwrap_or(Value::Null), lines);
+                document
+                    .features
+                    .set_server_folds(Some(folds), &document.editor, cx);
+            }
+            SrStructure::Symbols(_symbols) => {}
+        }
+        cx.notify();
     }
 
     /// The text of an SR config changed: the server hears of it, the cursor goes into a
@@ -148,6 +204,7 @@ impl RemoteEditorWorkspace {
         }
         let styles = MonacoTokens::for_theme(cx.theme().app, MONARCH_GENERAL_TEXT);
         sr.color(&editor, styles, TOKENS_DELAY, cx);
+        self.sr_structure_load(path, STRUCTURE_DELAY, cx);
         if self.sr_ui.tree_open {
             self.sr_tree_load(tree::REFRESH, cx);
         }
@@ -173,10 +230,15 @@ impl RemoteEditorWorkspace {
             }
             SrLanguageEvent::Refresh(language) => {
                 let styles = MonacoTokens::for_theme(cx.theme().app, MONARCH_GENERAL_TEXT);
-                for document in self.documents.values() {
+                let mut refreshed = Vec::new();
+                for (path, document) in &self.documents {
                     if let Some(sr) = document.sr.as_ref().filter(|sr| sr.language == *language) {
                         sr.color(&document.editor, styles.clone(), Duration::ZERO, cx);
+                        refreshed.push(path.clone());
                     }
+                }
+                for path in refreshed {
+                    self.sr_structure_load(&path, Duration::ZERO, cx);
                 }
             }
             SrLanguageEvent::State => {
@@ -188,6 +250,25 @@ impl RemoteEditorWorkspace {
                     .is_some_and(|tree| tree.nodes.is_none() || tree.problem.is_some())
                 {
                     self.sr_tree_load(Duration::ZERO, cx);
+                }
+                // So are the folds and the outline of a config that got none.
+                let store = SrLanguageStore::global(cx);
+                let waiting: Vec<String> = self
+                    .sr_ui
+                    .unanswered
+                    .iter()
+                    .filter(|path| {
+                        self.documents
+                            .get(*path)
+                            .and_then(|document| document.sr.as_ref())
+                            .and_then(|sr| store.read(cx).server(sr.language))
+                            .is_some_and(|server| server.status == SrServerStatus::Running)
+                    })
+                    .cloned()
+                    .collect();
+                for path in waiting {
+                    self.sr_ui.unanswered.remove(&path);
+                    self.sr_structure_load(&path, Duration::ZERO, cx);
                 }
                 cx.notify();
             }
