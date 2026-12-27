@@ -770,6 +770,7 @@ impl AppShell {
     /// - `drop-hint`: over the middle of the tab in front.
     /// - `drop-exit`: shown at the right of the tab in front, and the heading of its pane
     ///   held outside the layout, over the Hosts panel.
+    /// - `drop-open-in`: no tab but a host out of the Hosts panel, over the row of tabs.
     pub(crate) fn hold_in_the_air(&mut self, scene: &str, cx: &mut Context<Self>) {
         let (Some(dragged), Some(front)) = (
             self.tabs.tabs.first().map(|tab| tab.id.clone()),
@@ -777,6 +778,17 @@ impl AppShell {
         ) else {
             return;
         };
+        // The press that picked it up took the keyboard (`tab_took_keyboard`).
+        cx.defer(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, cx| window.blur(cx));
+            }
+        });
+        cx.notify();
+        if scene == "drop-open-in" {
+            self.tab_motion.open_in = self.tabs.tab(&front).map(|tab| tab.pane_id.clone());
+            return;
+        }
         self.tab_motion.dragging = Some(dragged.clone());
         match scene {
             "drop-hint" => {

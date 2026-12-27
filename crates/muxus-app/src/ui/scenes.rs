@@ -43,8 +43,8 @@
 //! - `many`: the demo plus 800 generated hosts.
 //! - `tabs:N`: N local shells in one pane.
 //! - `strip-…`: the rows of tabs in other states, listed in `ui/strip_scenes.rs`.
-//! - `drop-…`: a tab held in the air over the window, listed at `hold_in_the_air` of
-//!   `ui/canvas_drop.rs`.
+//! - `drop-…`: a tab or a host held in the air over the window, listed at
+//!   `hold_in_the_air` of `ui/canvas_drop.rs`.
 //!
 //! Commands are typed once the terminal shows a prompt, the way the capture
 //! script waits for `$ ` before typing. A scene changes the window through the
@@ -220,7 +220,6 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Run("status", 900),
                 Step::Connect("web-02"),
                 Step::Wait(400),
-                Step::Do(caret_between_blinks),
                 Step::Do(hold_in_the_air),
             ]
         }
