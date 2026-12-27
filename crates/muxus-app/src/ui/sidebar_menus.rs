@@ -14,12 +14,13 @@ use muxus_app::features::host_editor::logic::management_prefill::management_host
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
 use muxus_app::features::rex::actions::can_rename_rex_terminal;
+use muxus_app::features::rex::save_host::typed_target;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
 use muxus_app::features::tmux::names::server_name;
 use muxus_app::features::tmux::records::{
-    ListedHost, TmuxHostRecord, kept_servers_label, record_has_server, record_listed,
-    session_servers_of, startable_servers_of,
+    TmuxHostRecord, kept_servers_label, record_has_server, record_listed, session_servers_of,
+    startable_servers_of,
 };
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::managed::{
@@ -963,20 +964,6 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
         .into(),
     );
     rows
-}
-
-/// How a host that was only typed is reached: the destination of its SSH profile
-/// (`host.profile.target` where `host.profile.kind === 'ssh'`).
-pub(crate) fn typed_target(host: &ListedHost) -> Option<String> {
-    let profile = host.rest.get("profile")?;
-    if profile.get("kind").and_then(|kind| kind.as_str()) != Some("ssh") {
-        return None;
-    }
-    profile
-        .get("target")
-        .and_then(|target| target.as_str())
-        .filter(|target| !target.is_empty())
-        .map(str::to_owned)
 }
 
 /// What the menu of a host with kept sessions that is no sidebar host reads (`RexHostMenu`).

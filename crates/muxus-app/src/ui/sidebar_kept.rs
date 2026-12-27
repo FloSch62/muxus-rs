@@ -14,6 +14,7 @@ use muxus_app::features::rex::host_mark::{
     AGO_TICK_MS, HostMarkAsk, MarkLink, host_mark, host_mark_element, host_mark_speaks, host_notes,
     host_notes_element, listing_stale, mark_link,
 };
+use muxus_app::features::rex::save_host::typed_target;
 use muxus_app::features::tmux::records::kept_servers_label;
 use muxus_app::hosts::VisibleNode;
 use muxus_app::hosts::sidebar_sessions::{HostSessionRow, HostSessions, KeptListing, SessionNode};
@@ -37,7 +38,7 @@ use crate::ui::sidebar::{
     label_text, now_ms, row_shell,
 };
 use crate::ui::sidebar_dnd::DragPreview;
-use crate::ui::sidebar_menus::{KeptAsk, NewOn, SidebarMenu, typed_target};
+use crate::ui::sidebar_menus::{KeptAsk, NewOn, SidebarMenu};
 use crate::ui::sidebar_rows::{ROW_GAP, row_action, row_chevron, row_note};
 
 /// What travels with a dragged session; the drag itself is kept by the panel from the

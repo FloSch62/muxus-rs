@@ -6,6 +6,23 @@
 
 use std::collections::HashSet;
 
+use crate::features::tmux::records::ListedHost;
+
+/// How a host that was only typed is reached, and what the editor opens filled in with:
+/// the destination of its SSH profile (`host.profile.target` where
+/// `host.profile.kind === 'ssh'`).
+pub fn typed_target(host: &ListedHost) -> Option<String> {
+    let profile = host.rest.get("profile")?;
+    if profile.get("kind").and_then(|kind| kind.as_str()) != Some("ssh") {
+        return None;
+    }
+    profile
+        .get("target")
+        .and_then(|target| target.as_str())
+        .filter(|target| !target.is_empty())
+        .map(str::to_owned)
+}
+
 /// How long after the editor closed a new host may still turn up in the list
 /// (`SAVED_HOST_WAIT_MS`).
 pub const SAVED_HOST_WAIT_MS: i64 = 10_000;
@@ -77,7 +94,25 @@ impl SavingHost {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_typed_host_is_reached_by_the_destination_of_its_ssh_profile() {
+        let typed = ListedHost::remote(
+            "target:ops@build-01",
+            "ops@build-01",
+            json!({ "kind": "ssh", "target": "ops@build-01" }),
+        );
+        assert_eq!(typed_target(&typed).as_deref(), Some("ops@build-01"));
+        let nowhere = ListedHost::remote("x", "x", json!({ "kind": "ssh", "target": "" }));
+        assert_eq!(typed_target(&nowhere), None);
+        let other = ListedHost::remote("x", "x", json!({ "kind": "telnet", "target": "x" }));
+        assert_eq!(typed_target(&other), None);
+        // This computer and a WSL distribution take no connection.
+        assert_eq!(typed_target(&ListedHost::local()), None);
+    }
 
     fn saving() -> SavingHost {
         SavingHost::new(
