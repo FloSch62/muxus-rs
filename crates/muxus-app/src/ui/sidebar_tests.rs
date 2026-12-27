@@ -2735,6 +2735,110 @@ mod kept {
         }
     }
 
+    /// `SessionRows` of `SidebarPinnedRows.tsx`: the rows beneath a host that is listed above
+    /// the tree are no part of the tree, and each is a tab stop of its own. In the client Tab
+    /// went from this computer's row to each of its sessions in turn; on one of them Alt+Down
+    /// and Alt+Up moved it among the others, and the arrows alone did nothing.
+    #[gpui::test]
+    fn the_rows_beneath_this_computer_are_tab_stops_of_their_own(cx: &mut TestAppContext) {
+        use gpui::{KeyUpEvent, Keystroke};
+        use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+        use muxus_app::sidebar::row_clicks::SidebarOpenGesture;
+
+        /// The row that has the keys.
+        fn keyed(h: &mut Harness<'_>) -> Option<String> {
+            h.sidebar.update_in(h.cx, |sidebar, window, _| {
+                let rows = sidebar.pinned_focus.borrow();
+                rows.iter()
+                    .find(|(_, focus)| focus.is_focused(window))
+                    .map(|(key, _)| key.clone())
+            })
+        }
+        let here = |sessions: &[&str]| {
+            listing(
+                ListedHost::local(),
+                sessions,
+                KeptLink::of(KeptLinkState::Live),
+            )
+        };
+        let mut h = harness(cx);
+        feed(&mut h, vec![here(&["main", "logs", "notes"])]);
+        let keys: Vec<String> = h.sidebar.read_with(h.cx, |sidebar, _| {
+            let local = &sidebar.sessions.by_key[LOCAL_ENVIRONMENT_KEY];
+            local.rows.iter().map(|row| row.key.clone()).collect()
+        });
+        assert_eq!(keys.len(), 3);
+
+        // Tab walks them in the order they are listed, after the search and what is beside
+        // it, and leaves them after the last.
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            let search = sidebar.search_focus(cx);
+            window.focus(&search, cx);
+        });
+        h.redraw();
+        let mut walked = Vec::new();
+        for _ in 0..24 {
+            h.cx.update(|window, cx| window.focus_next(cx));
+            h.redraw();
+            match keyed(&mut h) {
+                Some(key) => walked.push(key),
+                None if walked.is_empty() => {}
+                None => break,
+            }
+        }
+        assert_eq!(walked, keys);
+
+        // A press puts the keys on a row. Where hosts open on a double click, it opens
+        // nothing.
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.open_gesture = SidebarOpenGesture::DoubleClick;
+            cx.notify();
+        });
+        h.redraw();
+        let logs = keys[1].clone();
+        click(
+            &mut h,
+            Box::leak(format!("pinned-row-{logs}").into_boxed_str()),
+        );
+        assert_eq!(keyed(&mut h), Some(logs.clone()));
+        assert!(h.actions().is_empty());
+
+        // Alt+Up and Alt+Down are the row's own.
+        for (keys, to) in [("alt-up", true), ("alt-down", false)] {
+            h.cx.simulate_keystrokes(keys);
+            match h.actions().as_slice() {
+                [SidebarAction::MoveSession { node, up }] => {
+                    assert_eq!((node.label.as_str(), *up), ("logs", to));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // The keys of the tree are not: the row is no part of it.
+        h.cx.simulate_keystrokes("down up home delete");
+        assert!(h.actions().is_empty());
+        assert_eq!(keyed(&mut h), Some(logs.clone()));
+
+        // Enter and Space open it under either gesture: the click a button makes of them.
+        for key in ["enter", "space"] {
+            h.cx.simulate_keystrokes(key);
+            h.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("a key"),
+            });
+            h.redraw();
+            match h.actions().as_slice() {
+                [SidebarAction::OpenSession(node)] => assert_eq!(node.label, "logs"),
+                other => panic!("unexpected {other:?} on {key}"),
+            }
+        }
+
+        // A row that is listed no longer is no tab stop.
+        feed(&mut h, vec![here(&["main"])]);
+        let left: Vec<String> = h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar.pinned_focus.borrow().keys().cloned().collect()
+        });
+        assert_eq!(left, [keys[0].clone()]);
+    }
+
     /// A destination that was only typed is listed above the tree with what it keeps,
     /// where it is saved as a host, and has a menu of its own.
     #[gpui::test]
