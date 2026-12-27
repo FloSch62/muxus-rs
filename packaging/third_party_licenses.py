@@ -22,8 +22,11 @@ LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unl
 # License texts a package is under but does not ship, by package name: files in
 # packaging/licenses. The crates of the terminal engine are published without the license of
 # the repository they come from, and the simdutf crate ships its own license but not that of
-# the C++ library it builds.
+# the C++ library it builds. The wuff and alloc-stdlib crates are published without the
+# license file of their repositories.
 SUPPLEMENTS = {
+    "alloc-stdlib": ["alloc-stdlib-LICENSE.txt"],
+    "wuff": ["wuff-LICENSE.txt"],
     "rio-vt": ["rio-LICENSE.txt"],
     "rio-graphics": ["rio-LICENSE.txt"],
     "rio-unicode": ["rio-LICENSE.txt"],

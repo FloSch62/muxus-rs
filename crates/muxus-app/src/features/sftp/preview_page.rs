@@ -231,6 +231,17 @@ pub struct Typeface {
     pub italic: bool,
 }
 
+/// A font file as the text system reads it: a WOFF or WOFF2 file is unpacked into the
+/// OpenType font it wraps (the engine's `FontFace` does the same with the bytes it is given).
+/// `None` for a wrapper that is broken.
+pub fn font_bytes(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+    match bytes.get(..4) {
+        Some(b"wOFF") => wuff::decompress_woff1(bytes).ok().map(Cow::Owned),
+        Some(b"wOF2") => wuff::decompress_woff2(bytes).ok().map(Cow::Owned),
+        _ => Some(Cow::Borrowed(bytes)),
+    }
+}
+
 /// The face a font file holds: its family (the typographic one where it names one), its
 /// weight and whether it slants.
 pub fn typeface(bytes: &[u8]) -> Option<Typeface> {
@@ -469,15 +480,20 @@ impl FilePreviewPage {
                     .spawn(async move { decoded_picture(&bytes) })
                     .await
                     .map(|decoded| Shown::Picture(decoded.into())),
-                _ => typeface(&bytes).and_then(|face| {
-                    // From the bytes: the typeface is this file's, whatever is installed.
-                    cx.update(|cx| {
-                        cx.text_system()
-                            .add_fonts(vec![Cow::Owned(bytes.to_vec())])
-                            .ok()
+                _ => {
+                    let font = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let font = font_bytes(&bytes)?.into_owned();
+                            Some((typeface(&font)?, font))
+                        })
+                        .await;
+                    font.and_then(|(face, font)| {
+                        // From the bytes: the typeface is this file's, whatever is installed.
+                        cx.update(|cx| cx.text_system().add_fonts(vec![Cow::Owned(font)]).ok())
+                            .map(|()| Shown::Typeface(face))
                     })
-                    .map(|()| Shown::Typeface(face))
-                }),
+                }
             };
             let _ = this.update(cx, |this, cx| {
                 this.fetched = Some(fetched);
@@ -1206,5 +1222,77 @@ mod tests {
             typeface(&std::fs::read(fonts.join("JetBrainsMono-700-Italic.ttf")).unwrap()).unwrap();
         assert_eq!(slanted.family.as_ref(), "JetBrains Mono");
         assert_eq!((slanted.weight, slanted.italic), (700., true));
+    }
+
+    /// A font packed as the WOFF it would be served as: its tables deflated one by one.
+    fn woff(sfnt: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let word = |at: usize| u32::from_be_bytes(sfnt[at..at + 4].try_into().unwrap());
+        let tables = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        let mut directory = Vec::new();
+        let mut data = Vec::new();
+        let mut unpacked = 12 + 16 * tables;
+        for table in 0..tables {
+            let record = 12 + 16 * table;
+            let (offset, length) = (word(record + 8) as usize, word(record + 12) as usize);
+            let mut deflate =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            deflate.write_all(&sfnt[offset..offset + length]).unwrap();
+            let deflated = deflate.finish().unwrap();
+            // A table that does not shrink is kept as it is.
+            let stored = if deflated.len() < length {
+                &deflated[..]
+            } else {
+                &sfnt[offset..offset + length]
+            };
+            directory.extend_from_slice(&sfnt[record..record + 4]);
+            let at = 44 + 20 * tables + data.len();
+            for value in [at, stored.len(), length] {
+                directory.extend_from_slice(&(value as u32).to_be_bytes());
+            }
+            directory.extend_from_slice(&sfnt[record + 4..record + 8]);
+            data.extend_from_slice(stored);
+            data.resize(data.len().next_multiple_of(4), 0);
+            unpacked += length.next_multiple_of(4);
+        }
+        let mut file = b"wOFF".to_vec();
+        file.extend_from_slice(&sfnt[..4]);
+        file.extend_from_slice(&((44 + directory.len() + data.len()) as u32).to_be_bytes());
+        file.extend_from_slice(&(tables as u16).to_be_bytes());
+        file.extend_from_slice(&[0; 2]);
+        file.extend_from_slice(&(unpacked as u32).to_be_bytes());
+        // Its version, and neither metadata nor private data.
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(&directory);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/previews");
+        std::fs::read(fixtures.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_woff_or_woff2_file_is_unpacked_into_the_font_it_wraps() {
+        let packed = fixture("box-drawing.woff2");
+        assert!(typeface(&packed).is_none(), "the wrapper itself is no font");
+        let font = font_bytes(&packed).expect("a WOFF2 file");
+        let face = typeface(&font).expect("the font inside");
+        assert_eq!(face.family.as_ref(), "Muxus Box Drawing");
+        // The same font as a WOFF: its tables deflated.
+        let wrapped = woff(&font);
+        assert!(wrapped.len() < font.len());
+        let again = font_bytes(&wrapped).expect("a WOFF file");
+        assert_eq!(typeface(&again), Some(face));
+        // A font that is not wrapped is read as it is.
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let plain = std::fs::read(fonts.join("Inter-400.ttf")).unwrap();
+        assert!(matches!(font_bytes(&plain), Some(Cow::Borrowed(_))));
+        // A wrapper that is cut short holds no font.
+        assert!(font_bytes(&packed[..packed.len() / 2]).is_none());
+        assert!(font_bytes(&wrapped[..wrapped.len() / 2]).is_none());
+        assert!(font_bytes(b"wOFF").is_none());
     }
 }
