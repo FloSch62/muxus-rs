@@ -128,7 +128,7 @@ pub const BACKDROP_ALPHA: f32 = 0.5;
 
 /// A point on `cubic-bezier(x1, y1, x2, y2)`: the curve's height where it is
 /// `x` of the way along.
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+pub(crate) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     let at = |a: f32, b: f32, t: f32| {
         3. * (1. - t) * (1. - t) * t * a + 3. * (1. - t) * t * t * b + t * t * t
     };
