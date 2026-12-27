@@ -6286,6 +6286,91 @@ mod polish {
         assert_eq!(stayed, [ids[1].clone()]);
     }
 
+    /// `programTitleCurrent` of `terminal-session.ts` starts out true for a session that is
+    /// attached to: what its program called the tab is still its word. Here the first output
+    /// in the new window took the name away, as it does for a session that starts.
+    #[gpui::test]
+    fn a_session_moved_to_another_window_keeps_the_name_its_program_gave_the_tab(
+        cx: &mut TestAppContext,
+    ) {
+        use muxus_app::session::LinkInput;
+        use muxus_app::state::tabs::TabPatch;
+
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        allow_further_windows(&fx, cx);
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let id = shell.tabs.open(muxus_app::model::ssh_profile("box"), "box");
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        wait_connected(&window, &id, cx);
+        let named = |window: &WindowHandle<AppShell>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    shell
+                        .tabs
+                        .tab(&id)
+                        .and_then(|tab| tab.program_title.clone())
+                })
+                .unwrap()
+        };
+        // The session speaks: the shell of the test server says back what is typed.
+        let speak = |window: &WindowHandle<AppShell>,
+                     word: &'static str,
+                     cx: &mut TestAppContext| {
+            let sent = window
+                .update(cx, |shell, _, cx| {
+                    let typed = word.as_bytes().to_vec();
+                    shell.send_to_session(&id, LinkInput::Data(typed), cx)
+                })
+                .unwrap();
+            assert!(sent, "the session takes input");
+            wait_until(cx, Duration::from_secs(10), "the answer", |cx| {
+                cx.executor().advance_clock(Duration::from_millis(10));
+                cx.run_until_parked();
+                window
+                    .update(cx, |shell, _, cx| {
+                        shell.terminals.get(&id).is_some_and(|terminal| {
+                            let shown = terminal.view.read(cx).snapshot(None).unwrap_or_default();
+                            shown.contains(word)
+                        })
+                    })
+                    .unwrap()
+            });
+        };
+        speak(&window, "first-window", cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.update(
+                    &id,
+                    TabPatch {
+                        program_title: Some(Some("edge-7".to_owned())),
+                        ..TabPatch::default()
+                    },
+                );
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        assert_eq!(named(&window, cx).as_deref(), Some("edge-7"));
+
+        let mut known = vec![window.window_id()];
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_tab_menu_action(&id, TabMenuAction::MoveToNewWindow, window, cx);
+            })
+            .unwrap();
+        let new = opened_window(&mut known, cx);
+        wait_connected(&new, &id, cx);
+        assert_eq!(named(&new, cx).as_deref(), Some("edge-7"));
+        // The session speaks in its new window: the name stays.
+        speak(&new, "second-window", cx);
+        assert_eq!(named(&new, cx).as_deref(), Some("edge-7"));
+    }
+
     /// The sessions the second side of a file browser offers are one list for the whole
     /// program, and every window handed its own over whenever it was drawn and found
     /// another's there: two windows with different tabs drew each other again without end.

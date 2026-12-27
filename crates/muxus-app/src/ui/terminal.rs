@@ -145,6 +145,14 @@ struct LiveSession {
     ready_at: Option<Instant>,
     saw_auth_prompt: bool,
     received_output: bool,
+    /// The session was running in another window and this one attached to it
+    /// (`pendingTransferId`): it is ready without a word more from the far end, and what it
+    /// was told at its start is on screen already.
+    attached: bool,
+    /// What the far end called the tab is this session's own word (`programTitleCurrent`):
+    /// so from the start for a session that is attached to, and from its first output for
+    /// a new one.
+    program_title_current: bool,
     waiting_for_output: bool,
     transport_suspect: bool,
     transient_status: bool,
@@ -1121,6 +1129,8 @@ impl AppShell {
             ready_at: None,
             saw_auth_prompt: false,
             received_output: false,
+            attached: attaching,
+            program_title_current: attaching,
             waiting_for_output: false,
             transport_suspect: false,
             transient_status: false,
@@ -1224,10 +1234,11 @@ impl AppShell {
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
-        let mut first_output = false;
+        let mut new_session_speaks = false;
         if let Some(session) = terminal.session.as_mut() {
             clear_transient = std::mem::take(&mut session.transient_status);
-            first_output = !std::mem::replace(&mut session.received_output, true);
+            session.received_output = true;
+            new_session_speaks = !std::mem::replace(&mut session.program_title_current, true);
             if session.waiting_for_output {
                 session.waiting_for_output = false;
                 if !session.transport_suspect {
@@ -1244,7 +1255,7 @@ impl AppShell {
                 }
             }
         }
-        if first_output {
+        if new_session_speaks {
             changed |= self.session_output_began(tab_id);
         }
         changed |= self.tabs.notify_output(tab_id);
@@ -1633,7 +1644,7 @@ impl AppShell {
     ) -> bool {
         self.clear_transient_status(tab_id, cx);
         let show_summary = self.prefs.ssh_session_summary;
-        let (pending, waiting, suspect) = {
+        let (pending, waiting, suspect, attached) = {
             let Some(session) = self
                 .terminals
                 .get_mut(tab_id)
@@ -1643,8 +1654,9 @@ impl AppShell {
             };
             session.ready = true;
             session.ready_at = Some(Instant::now());
+            // A session that came from another window has said what it had to say there.
             session.waiting_for_output =
-                should_wait_for_terminal_output(kind, session.received_output);
+                !session.attached && should_wait_for_terminal_output(kind, session.received_output);
             let pending = {
                 let mut gate = session.gate.lock().unwrap_or_else(|p| p.into_inner());
                 gate.ready = true;
@@ -1655,6 +1667,7 @@ impl AppShell {
                 pending,
                 session.waiting_for_output,
                 session.transport_suspect,
+                session.attached,
             )
         };
         if let Some(interruption) = self
@@ -1664,7 +1677,11 @@ impl AppShell {
         {
             drop(interruption);
         }
-        if show_summary && let Some(summary) = summary {
+        // A session that is attached to replays its `ready`; its summary is on screen.
+        if show_summary
+            && !attached
+            && let Some(summary) = summary
+        {
             self.write_to(
                 tab_id,
                 &muxus_term_view::muxus_term::ssh_summary::format_ssh_session_summary(&summary),
