@@ -906,6 +906,7 @@ impl Session {
                 pixel_height: 0,
             },
             &environment,
+            None,
         )
         .map_err(|error| error.to_string())?;
         let (link, events) = TransportLink::new(pty.channels);
