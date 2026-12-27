@@ -30,15 +30,24 @@ fn wraps<L: EventListener>(term: &Crosswords<L>, line: i32) -> bool {
 
 /// A taller screen took `lines` lines back from the scrollback: they return to it, and the
 /// rows the screen gained are blank ones at its bottom.
-pub(super) fn return_to_scrollback<L: EventListener>(term: &mut Crosswords<L>, lines: usize) {
+pub(super) fn return_to_scrollback<L: EventListener>(
+    term: &mut Crosswords<L>,
+    lines: usize,
+    limit: usize,
+) -> Option<bool> {
     if lines == 0 {
-        return;
+        return None;
     }
+    // What the scrollback cannot hold leaves its top.
+    let history = term.history_size();
+    let leaving = (history + lines).saturating_sub(limit) as i32;
+    let first = (leaving > 0).then(|| wraps(term, leaving - 1 - history as i32));
     let screen = Line(0)..Line(term.screen_lines() as i32);
     let grid = &mut term.grid;
     grid.scroll_up(&screen, lines);
     grid.cursor.pos.row = Line((grid.cursor.pos.row.0 - lines as i32).max(0));
     grid.saved_cursor.pos.row = Line((grid.saved_cursor.pos.row.0 - lines as i32).max(0));
+    first
 }
 
 /// The scrollback gives its last `lines` lines back to the top of the screen, and as many rows
@@ -297,7 +306,11 @@ impl Layout {
 
     /// Lay the screen over the rewrapped buffer as xterm.js would have. Returns the buffer
     /// line of the saved cursor.
-    pub fn settle<L: EventListener>(self, term: &mut Crosswords<L>) -> i64 {
+    pub fn settle<L: EventListener>(
+        self,
+        term: &mut Crosswords<L>,
+        limit: usize,
+    ) -> (i64, Option<bool>) {
         let rows = term.screen_lines() as i64;
         // What the rewrap trimmed off the top counts as rows the text took, too.
         let trimmed = (term.lines_evicted() - self.evicted) as i64;
@@ -315,10 +328,12 @@ impl Layout {
         };
         // The scrollback as it would be with nothing trimmed.
         let history = term.history_size() as i64 + trimmed;
+        let mut first = None;
         if scrollback > history {
             // Rows the engine filled at the bottom of the screen are blank ones again. What
             // the scrollback cannot hold leaves its top.
-            return_to_scrollback(term, (scrollback - history).min(rows - 1) as usize);
+            let lines = (scrollback - history).min(rows - 1) as usize;
+            first = return_to_scrollback(term, lines, limit);
         } else if scrollback < history {
             // Lines the engine left in the scrollback come back, as far as blank rows at
             // the bottom of the screen make room for them.
@@ -345,7 +360,7 @@ impl Layout {
         }
         grid.cursor.pos.row = Line(cursor.clamp(0, rows - 1) as i32);
         grid.saved_cursor.pos.row = Line((saved - history).clamp(0, rows - 1) as i32);
-        saved
+        (saved, first)
     }
 }
 

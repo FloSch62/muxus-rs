@@ -43,7 +43,7 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
   const term = new Terminal({
     cols: Number(cols),
     rows: Number(rows),
-    scrollback: 50,
+    scrollback: Number(process.env.MUXUS_TERM_SCROLLBACK ?? 50),
     scrollOnEraseInDisplay: true,
     allowProposedApi: true,
     vtExtensions: { kittyKeyboard: true },

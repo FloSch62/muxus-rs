@@ -808,6 +808,7 @@ impl Emulator {
             // view's.
             12 => state(self.cursor_blink.unwrap_or(true)),
             25 => state(self.core.cursor().visible),
+            45 => state(self.core.reverse_wrap()),
             66 => state(self.core.application_keypad()),
             67 | 1005 | 1015 => 4,
             1000 => state(self.mouse_protocol == MouseProtocol::Vt200),
@@ -820,8 +821,7 @@ impl Emulator {
             1048 => 1,
             2004 => state(self.core.bracketed_paste()),
             2026 => state(self.core.synchronized_update()),
-            // 3 (132 columns) and 9001 (win32 input) are switched off in Muxus; 45 (reverse
-            // wraparound) is not done here.
+            // 3 (132 columns) and 9001 (win32 input) are switched off in Muxus.
             _ => 0,
         }
     }
@@ -1194,7 +1194,7 @@ impl TextBuffer for Emulator {
     }
 
     fn is_wrapped(&self, line: usize) -> bool {
-        line > 0 && self.core.wraps(line - 1)
+        self.core.continues(line)
     }
 
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {

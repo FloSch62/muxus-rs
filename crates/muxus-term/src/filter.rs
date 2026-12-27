@@ -93,6 +93,8 @@ pub enum Query {
 enum State {
     Ground,
     Escape,
+    /// Saw ESC and an intermediate byte: the final byte follows.
+    EscapeIntermediate,
     Csi,
     /// Reading the OSC number.
     OscCode,
@@ -148,6 +150,10 @@ pub struct StreamFilter {
     osc_code: u32,
     /// The string being passed on can carry an image.
     picture: Option<Picture>,
+    /// The last thing the terminal did was print a character. REP (`CSI Ps b`) repeats that
+    /// character only then: xterm.js forgets it with every control character and every
+    /// sequence, the engine keeps it.
+    printed: bool,
     out: Vec<Segment>,
     bytes: Vec<u8>,
 }
@@ -159,6 +165,7 @@ impl Default for StreamFilter {
             pending: Vec::new(),
             osc_code: 0,
             picture: None,
+            printed: false,
             out: Vec::new(),
             bytes: Vec::new(),
         }
@@ -236,7 +243,14 @@ impl StreamFilter {
     /// Bytes that cannot change the state (see `feed`), as `step` would take them one by one.
     fn take_run(&mut self, run: &[u8]) {
         match self.state {
-            State::Ground | State::StringPass | State::OscPass => self.bytes.extend_from_slice(run),
+            State::Ground => {
+                self.bytes.extend_from_slice(run);
+                // DEL is neither printed nor acted on.
+                if let Some(&last) = run.iter().rev().find(|byte| **byte != 0x7f) {
+                    self.printed = last >= 0x20;
+                }
+            }
+            State::StringPass | State::OscPass => self.bytes.extend_from_slice(run),
             State::Csi => self.pending.extend_from_slice(run),
             State::OscPayload => {
                 let room = MAX_OSC_PAYLOAD.saturating_sub(self.pending.len());
@@ -247,6 +261,11 @@ impl StreamFilter {
     }
 
     fn step(&mut self, byte: u8) {
+        if self.state == State::Escape && !matches!(byte, b'[' | 0x1b) {
+            // After any sequence no character is the last one printed. A control sequence
+            // says so where it ends, and a second ESC is no sequence yet.
+            self.printed = false;
+        }
         match self.state {
             State::Ground => {
                 if byte == 0x1b {
@@ -255,6 +274,9 @@ impl StreamFilter {
                     self.pending.push(byte);
                 } else {
                     self.bytes.push(byte);
+                    if byte != 0x7f {
+                        self.printed = byte >= 0x20;
+                    }
                 }
             }
             State::Escape => match byte {
@@ -305,7 +327,25 @@ impl StreamFilter {
                     self.bytes.extend_from_slice(&self.pending);
                     self.bytes.push(byte);
                     self.pending.clear();
-                    // Intermediates (ESC ( B, ESC # 8, …) take one more byte, which is ordinary.
+                    // Intermediates (ESC ( B, ESC # 8, …) take a final byte, which is no
+                    // character that was printed.
+                    self.state = if (0x20..=0x2f).contains(&byte) {
+                        State::EscapeIntermediate
+                    } else {
+                        State::Ground
+                    };
+                }
+            },
+            State::EscapeIntermediate => match byte {
+                0x1b => {
+                    self.state = State::Escape;
+                    self.pending.clear();
+                    self.pending.push(byte);
+                }
+                // More intermediates, and controls, which act and leave the sequence open.
+                0x20..=0x2f | 0x00..=0x17 | 0x19 | 0x1c..=0x1f => self.bytes.push(byte),
+                _ => {
+                    self.bytes.push(byte);
                     self.state = State::Ground;
                 }
             },
@@ -320,6 +360,7 @@ impl StreamFilter {
                     self.pending.clear();
                 } else if byte == 0x18 || byte == 0x1a || self.pending.len() > MAX_CSI {
                     // CAN/SUB abort the sequence; an absurdly long one passes through as is.
+                    self.printed = false;
                     let sequence = std::mem::take(&mut self.pending);
                     self.bytes.extend_from_slice(&sequence);
                     self.state = State::Ground;
@@ -494,7 +535,14 @@ impl StreamFilter {
         // sequence = ESC [ params… final
         let body = &sequence[2..sequence.len() - 1];
         let final_byte = *sequence.last().expect("final byte");
+        let printed = std::mem::take(&mut self.printed);
         if body.iter().any(|b| *b < 0x20) {
+            if final_byte == b'b' {
+                // The controls are acted on as they come, and a REP after them has nothing
+                // to repeat.
+                self.bytes.extend(body.iter().filter(|b| **b < 0x20));
+                return;
+            }
             // Embedded controls: leave the sequence to the emulator.
             self.bytes.extend_from_slice(sequence);
             return;
@@ -505,6 +553,8 @@ impl StreamFilter {
             .filter(|b| matches!(b, b'?' | b'>' | b'<' | b'='));
         let intermediates = body.iter().any(|b| (0x20..=0x2f).contains(b));
         match (private, intermediates, final_byte) {
+            // REP with no character printed right before it repeats nothing.
+            (None, false, b'b') if !printed => {}
             (None, false, b'm') => {
                 if sgr_needs_rewrite(body) {
                     for piece in rewrite_sgr(body) {

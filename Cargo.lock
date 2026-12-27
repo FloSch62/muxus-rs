@@ -6916,6 +6916,7 @@ dependencies = [
  "muxus-core",
  "percent-encoding",
  "regex",
+ "rio-graphics",
  "rio-vt",
  "serde",
  "serde_json",

@@ -8,7 +8,10 @@
 //! ```
 //!
 //! `MUXUS_TERM_RESIZES=500` adds that many made-up resize cases to the corpus (see
-//! `random_resizes`), for a new engine release or a change to the resize.
+//! `random_resizes`), for a new engine release or a change to the resize, and
+//! `MUXUS_TERM_MARKS=500` as many for the wrap marks (`random_marks`).
+//! `MUXUS_TERM_SCROLLBACK=0` runs the cases with that scrollback instead of 50 lines; the oracle
+//! reads the same variable.
 //!
 //! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
 //! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
@@ -1152,13 +1155,142 @@ fn random_resizes(count: usize) -> Vec<Case> {
         .collect()
 }
 
+/// Cases for the wrap marks, made up by a fixed sequence of numbers: a small screen, text that
+/// wraps on it, and between the pieces of text everything that moves rows or the cursor or
+/// erases: line feeds, cursor moves, erasing, inserted and deleted cells and lines, scrolls
+/// within margins, the other screen, a saved cursor. `MUXUS_TERM_MARKS` says how many to add to
+/// the corpus.
+fn random_marks(count: usize) -> Vec<Case> {
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    (0..count)
+        .map(|index| {
+            let cols = 4 + below(8) as u16;
+            let rows = 3 + below(4) as u16;
+            let (c, r) = (u64::from(cols), u64::from(rows));
+            let mut steps = Vec::new();
+            let mut letter = 0_u8;
+            for _ in 0..3 + below(4) {
+                let mut text = String::new();
+                for _ in 0..2 + below(6) {
+                    let op = below(60);
+                    let n = 1 + below(3);
+                    match op {
+                        // Text is most of it: a row and a half on average, a few wide.
+                        0..=15 => {
+                            for _ in 0..1 + below(c * 2 + 2) {
+                                if below(12) == 0 {
+                                    text.push('中');
+                                } else {
+                                    text.push(char::from(b'a' + letter % 26));
+                                    letter += 1;
+                                }
+                            }
+                        }
+                        // Exactly to the end of the row.
+                        16 | 17 => text.push_str(&format!("\x1b[{}G{}", 1 + below(c), "=".repeat(cols as usize))),
+                        18 | 19 => text.push_str("\r\n"),
+                        20 | 21 => text.push('\n'),
+                        22 => text.push('\r'),
+                        23 => text.push_str(&"\x08".repeat(1 + below(c + 2) as usize)),
+                        24..=26 => text.push_str(&format!("\x1b[{};{}H", 1 + below(r), 1 + below(c))),
+                        27 => text.push_str(&format!("\x1b[{n}A")),
+                        28 => text.push_str(&format!("\x1b[{n}B")),
+                        29 => text.push_str(&format!("\x1b[{}K", below(3))),
+                        30 => text.push_str(&format!("\x1b[{}J", below(4))),
+                        31 => text.push_str(&format!("\x1b[{n}X")),
+                        32 => text.push_str(&format!("\x1b[{n}@")),
+                        33 => text.push_str(&format!("\x1b[{n}P")),
+                        34 => text.push_str(&format!("\x1b[{n}L")),
+                        35 => text.push_str(&format!("\x1b[{n}M")),
+                        36 => text.push_str(&format!("\x1b[{n}S")),
+                        37 => text.push_str(&format!("\x1b[{n}T")),
+                        38 => text.push_str(["\x1bM", "\x1bD", "\x1bE"][below(3) as usize]),
+                        39 => {
+                            let top = 1 + below(r);
+                            let bottom = top + below(r - top + 1);
+                            if below(3) == 0 {
+                                text.push_str("\x1b[r");
+                            } else {
+                                text.push_str(&format!("\x1b[{top};{bottom}r"));
+                            }
+                        }
+                        40 => text.push_str(["\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l"][below(4) as usize]),
+                        41 => text.push_str(["\x1b[?45h", "\x1b[?45l", "\x1b[?6h", "\x1b[?6l"][below(4) as usize]),
+                        42 => text.push_str(
+                            ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?1047h", "\x1b[?1047l"]
+                                [below(6) as usize],
+                        ),
+                        43 => text.push_str(["\x1b7", "\x1b8"][below(2) as usize]),
+                        44 => text.push_str(&format!("\x1b[{}b", 1 + below(c * 2))),
+                        45 => text.push_str(["\x1b#8", "\t", "\x1b[6n"][below(3) as usize]),
+                        46 => text.push_str(&format!("\x1b[{}G", 1 + below(c))),
+                        47 => text.push_str(&format!("\x1b[{}d", 1 + below(r))),
+                        // Characters of no width, and wide ones outside the first plane.
+                        48 => text.push_str(["e\u{301}", "\u{301}", "\u{200d}", "a\u{fe0f}"][below(4) as usize]),
+                        49 => text.push_str(["😀", "❤\u{fe0f}", "a b", "\u{a0}é"][below(4) as usize]),
+                        50 => text.push_str(
+                            &[
+                                "\x1bH".to_owned(),
+                                "\x1b[g".to_owned(),
+                                "\x1b[3g".to_owned(),
+                                format!("\x1b[{n}I"),
+                                format!("\x1b[{n}Z"),
+                            ][below(5) as usize],
+                        ),
+                        51 => text.push_str(&format!("\x1b[{n}{}", ["a", "e", "E", "F", "C", "D", "`"][below(7) as usize])),
+                        52 => text.push_str(&format!("\x1b[{n}{}", [" @", " A", "'}", "'~"][below(4) as usize])),
+                        53 => text.push_str(
+                            &[
+                                format!("\x1b[?{}J", below(3)),
+                                format!("\x1b[?{}K", below(3)),
+                                "\x1b[1\"q".to_owned(),
+                                "\x1b[0\"q".to_owned(),
+                            ][below(4) as usize],
+                        ),
+                        54 => text.push_str(["\x1b(0qqx\x1b(B", "\x0e", "\x0f", "\x1b)0"][below(4) as usize]),
+                        55 => text.push_str(["\x1b[!p", "\x1b[!p", "\x1b[!p", "\x1bc"][below(4) as usize]),
+                        56 => text.push_str(["\x1b[41m", "\x1b[m", "\x1b[7m", "\x1b[1;4m"][below(4) as usize]),
+                        57 => text.push_str(["\x7f", "\0", "\x1b\x1b[C", "\x1b[3\x18", "\x0b", "\x0c"][below(6) as usize]),
+                        58 => text.push_str(
+                            &[
+                                format!("\x1b[{};{}f", 1 + below(r), 1 + below(c)),
+                                "\x1b[s".to_owned(),
+                                "\x1b[u".to_owned(),
+                            ][below(3) as usize],
+                        ),
+                        _ => text.push_str(&format!("\x1b[{n}b")),
+                    }
+                }
+                steps.push(w(&text));
+            }
+            let name = Box::leak(format!("random-marks-{index}").into_boxed_str());
+            case(name, cols, rows, steps)
+        })
+        .collect()
+}
+
 /// The corpus, and the random cases asked for.
 fn cases() -> Vec<Case> {
     let mut cases = corpus();
     if let Ok(count) = std::env::var("MUXUS_TERM_RESIZES") {
         cases.extend(random_resizes(count.parse().expect("a number of cases")));
     }
+    if let Ok(count) = std::env::var("MUXUS_TERM_MARKS") {
+        cases.extend(random_marks(count.parse().expect("a number of cases")));
+    }
     cases
+}
+
+/// The scrollback the cases run with: 50 lines, or what `MUXUS_TERM_SCROLLBACK` says (the
+/// oracle reads the same variable).
+fn scrollback() -> usize {
+    std::env::var("MUXUS_TERM_SCROLLBACK").map_or(50, |lines| lines.parse().expect("a number of lines"))
 }
 
 /// The grid alone, in a form xterm.js can be dumped in too.
@@ -1189,7 +1321,7 @@ fn grid(term: &Emulator, out: &mut String) {
 
 /// The grid after every step, and what the terminal answered in it (as hex).
 fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
-    let mut term = emulator(case.cols, case.rows, 50);
+    let mut term = emulator(case.cols, case.rows, scrollback());
     for (index, step) in case.steps.iter().enumerate() {
         match step {
             Step::Write(bytes) => term.write(bytes),
@@ -1214,7 +1346,7 @@ fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
 }
 
 fn run(case: &Case, split: bool, out: &mut String, full: bool) {
-    let mut term = emulator(case.cols, case.rows, 50);
+    let mut term = emulator(case.cols, case.rows, scrollback());
     for (index, step) in case.steps.iter().enumerate() {
         match step {
             Step::Write(bytes) => {
@@ -1343,7 +1475,7 @@ fn random_pieces(count: usize, cols: u64, rows: u64) -> Vec<String> {
 fn the_rows_named_as_changed_are_all_that_changed() {
     let mut kept_rows = 0;
     for case in cases() {
-        let mut term = emulator(case.cols, case.rows, 50);
+        let mut term = emulator(case.cols, case.rows, scrollback());
         let mut kept = Kept::new();
         kept.follow(&mut term, case.name);
         for step in &case.steps {
