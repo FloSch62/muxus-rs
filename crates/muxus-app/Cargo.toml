@@ -72,6 +72,11 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The id of the app's window on X11, which a page shown inside a tab is a child of (already
+# in the tree via gpui).
+raw-window-handle = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 # The single-instance named pipe (features/desktop).
 tokio = { version = "1", features = ["io-util", "net", "rt"] }

@@ -893,16 +893,18 @@ impl AppShell {
         }
     }
 
-    /// A saved web page shown in a tab (`WebPageView`). Pages open in a window of their own
-    /// so far (`ui::web_hosts`), so nothing is drawn for a tab of one yet: the page in a tab
-    /// plugs in here.
+    /// A saved web page shown in a tab (`WebPageView`): the page that `ui::web_pages` keeps
+    /// for the tab. Until it has one the pane is empty.
     fn render_web_page(
         &mut self,
-        _tab: &TerminalTab,
+        tab: &TerminalTab,
         _shown: TabShown,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        div().size_full().into_any_element()
+        match self.web_page_element(&tab.id) {
+            Some(page) => div().size_full().child(page).into_any_element(),
+            None => div().size_full().into_any_element(),
+        }
     }
 
     /// The host monitor's tab (`HostMonitorView`, `ViewKind::Monitor`): the view of
@@ -929,6 +931,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_web_page(tab_id, window, cx) {
+            return;
+        }
         if !self.focus_new_tab_page(tab_id, window, cx) {
             self.focus_terminal(tab_id, window, cx);
         }

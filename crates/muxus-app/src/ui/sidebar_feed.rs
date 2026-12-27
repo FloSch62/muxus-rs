@@ -21,7 +21,7 @@ use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
 use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, saved_host, typed_host};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::pane_actions::shows_kept_terminal;
-use muxus_app::state::session_actions::connect_managed_host;
+use muxus_app::state::session_actions::{OpenOptions, connect_managed_host_with};
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
@@ -203,7 +203,8 @@ impl AppShell {
             .filter_map(|dragged| all.iter().find(|host| host.key() == dragged.host_key))
             .cloned()
             .collect();
-        // A page opens in a window of its own next to the tabs: it has no tab to place.
+        // Without page views in this build a page opens in a browser: it has no tab to
+        // place.
         let hosts = self.open_web_hosts_of(&dragged, cx);
         let guard = &mut self.launch_guard;
         let now = Instant::now();
@@ -213,7 +214,10 @@ impl AppShell {
             pane_id,
             &hosts,
             beside,
-            |tabs, host| connect_managed_host(tabs, guard, host, None, now),
+            // What is dropped on a pane belongs there, a page set to open in the browser too.
+            |tabs, host| {
+                connect_managed_host_with(tabs, guard, host, None, OpenOptions::in_tab(), now)
+            },
         );
         self.tabs_changed(cx);
     }

@@ -39,4 +39,5 @@ pub mod text_decoding;
 pub mod tmux;
 pub mod update_version;
 pub mod validate;
+pub mod web_pages;
 pub mod wsl;

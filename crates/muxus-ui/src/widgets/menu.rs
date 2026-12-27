@@ -237,6 +237,9 @@ impl RenderOnce for Popup {
                         div()
                             .id("menu-content")
                             .occlude()
+                            .child(crate::widgets::occlusion::dismissed_occluder(
+                                outside.clone(),
+                            ))
                             .on_mouse_down_out(move |_, window, cx| outside(window, cx))
                             .child(OptionScope {
                                 child: self.content,
@@ -248,6 +251,7 @@ impl RenderOnce for Popup {
             .into_any_element();
         }
         let (left, right) = (self.on_dismiss.clone(), self.on_dismiss.clone());
+        let beside = self.on_dismiss.clone();
         // The keyboard: the focus moves into the menu and the arrows walk it
         // (`MenuList`, see `menu_keyboard`).
         let keyboard = window.use_keyed_state("muxus-menu-keyboard", cx, MenuFocus::new);
@@ -271,6 +275,7 @@ impl RenderOnce for Popup {
                             surface.child(
                                 div()
                                     .id("menu-content")
+                                    .child(crate::widgets::occlusion::dismissed_occluder(beside))
                                     .key_context(MENU_KEY_CONTEXT)
                                     .track_focus(&container)
                                     .on_key_down(move |event, window, cx| {

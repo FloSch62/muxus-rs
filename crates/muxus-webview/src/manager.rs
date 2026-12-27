@@ -1,21 +1,16 @@
-//! The app's side of the page windows (`openWebWindow`, `focusWebWindow`,
-//! `closeAllWebWindows` and `registerWebWindows` in `electron/src/web-windows.ts`): one window
-//! per saved host, each a process of its own (see [`crate::protocol`]). A window owns the proxy
-//! forward it was opened with; when it closes, [`WebWindows::closed`] names that forward so the
-//! app stops it.
+//! The app's side of the topology windows: one window per lab, each a process of its own (see
+//! [`crate::protocol`]). The views of saved pages are [`crate::hosts`]'.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::Value;
-
 use crate::protocol::{WEB_WINDOW_ARG, WebWindowCommand, WebWindowEvent, WebWindowLaunch, line};
-use crate::request::{WebWindowResult, is_window_key, parse_web_window_request};
+use crate::request::WebWindowResult;
 use crate::topology::{TopologyTheme, TopologyWindowRequest, is_valid_topology_request};
 
 /// A page window that closed.
@@ -76,15 +71,6 @@ fn send(window: &mut OpenWindow, command: WebWindowCommand) -> bool {
     window.stdin.write_all(text.as_bytes()).is_ok() && window.stdin.flush().is_ok()
 }
 
-/// A folder only this user can read: it holds the page's cookies.
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
 impl WebWindows {
     /// Windows run by this very program (`muxus --web-window`), keeping each host's cookies
     /// and storage in its own folder under `data_root`.
@@ -137,44 +123,6 @@ impl WebWindows {
         lock(&self.inner.windows).contains_key(key)
     }
 
-    /// `focusWebWindow`: bring a host's open window to the front; false when it has none.
-    pub fn focus(&self, key: &str) -> bool {
-        let mut windows = lock(&self.inner.windows);
-        windows
-            .get_mut(key)
-            .is_some_and(|window| send(window, WebWindowCommand::Focus))
-    }
-
-    /// `muxus:web:open`: open the window a request asks for, or focus the host's open one.
-    /// On [`WebWindowResult::Focused`] and [`WebWindowResult::Invalid`] the caller stops the
-    /// forward it passed along (the open window's proxy serves the page, or nothing will).
-    pub fn open(&self, request: &Value) -> Result<WebWindowResult, String> {
-        let Some(request) = parse_web_window_request(request) else {
-            return Ok(WebWindowResult::Invalid);
-        };
-        let mut windows = lock(&self.inner.windows);
-        if let Some(window) = windows.get_mut(&request.key)
-            && send(window, WebWindowCommand::Focus)
-        {
-            // Another app window got here first; its proxy serves the page.
-            return Ok(WebWindowResult::Focused);
-        }
-        debug_assert!(is_window_key(&request.key));
-        let data_directory = self.data_directory(&request.key);
-        create_private_dir(&data_directory).map_err(|error| {
-            format!(
-                "Could not create {} for the page: {error}",
-                data_directory.display()
-            )
-        })?;
-        let launch = WebWindowLaunch {
-            request: serde_json::to_value(&request).unwrap_or(Value::Null),
-            data_directory,
-            topology: None,
-        };
-        self.spawn(windows, request.key, &launch, request.forward_id)
-    }
-
     /// Show a lab's topology in a window of its own (see [`crate::topology`]), or bring the
     /// lab's open window to the front.
     pub fn open_topology(
@@ -191,8 +139,7 @@ impl WebWindows {
             return Ok(WebWindowResult::Focused);
         }
         let launch = WebWindowLaunch {
-            request: Value::Null,
-            data_directory: PathBuf::new(),
+            pages: None,
             topology: Some(request.clone()),
         };
         self.spawn(windows, request.key.clone(), &launch, None)
@@ -326,9 +273,8 @@ impl WebWindows {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
-
-    use serde_json::json;
 
     use super::*;
 
@@ -353,16 +299,6 @@ done
         (windows, log)
     }
 
-    fn request(forward: Option<&str>) -> Value {
-        let mut request =
-            json!({ "key": "host_1", "url": "https://grafana.lab", "title": "Grafana" });
-        if let Some(id) = forward {
-            request["proxy"] = json!("socks5://127.0.0.1:41000");
-            request["forwardId"] = json!(id);
-        }
-        request
-    }
-
     fn next_closed(windows: &WebWindows) -> ClosedWebWindow {
         let closed = windows.closed();
         for _ in 0..200 {
@@ -383,83 +319,6 @@ done
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("{} never had {text}", path.display());
-    }
-
-    #[test]
-    fn opens_one_window_per_host_and_focuses_it_on_reopen() {
-        let scratch = tempfile::tempdir().unwrap();
-        let (windows, log) = windows(WINDOW, scratch.path());
-
-        assert_eq!(
-            windows.open(&request(Some("fwd1"))),
-            Ok(WebWindowResult::Opened)
-        );
-        assert!(windows.is_open("host_1"));
-        assert!(scratch.path().join("web-pages/host_1").is_dir());
-        let launch: WebWindowLaunch =
-            serde_json::from_str(wait_for(&log.with_extension("launch"), "dataDirectory").trim())
-                .unwrap();
-        assert_eq!(launch.request, request(Some("fwd1")));
-        assert_eq!(
-            launch.data_directory,
-            scratch.path().join("web-pages/host_1")
-        );
-
-        assert_eq!(
-            windows.open(&request(Some("fwd2"))),
-            Ok(WebWindowResult::Focused)
-        );
-        assert!(windows.focus("host_1"));
-        assert!(!windows.focus("other"));
-        wait_for(&log.with_extension("commands"), "focus");
-
-        windows.close_all();
-        let closed = next_closed(&windows);
-        assert_eq!(
-            closed,
-            ClosedWebWindow {
-                key: "host_1".into(),
-                forward_id: Some("fwd1".into()),
-                error: None,
-            }
-        );
-        assert!(!windows.is_open("host_1"));
-    }
-
-    #[test]
-    fn refuses_a_request_a_window_must_not_show() {
-        let scratch = tempfile::tempdir().unwrap();
-        let (windows, _) = windows(WINDOW, scratch.path());
-        let mut bad = request(Some("fwd1"));
-        bad["url"] = json!("file:///etc/passwd");
-        assert_eq!(windows.open(&bad), Ok(WebWindowResult::Invalid));
-        assert!(!windows.is_open("host_1"));
-    }
-
-    #[test]
-    fn reports_why_a_window_could_not_be_shown() {
-        let scratch = tempfile::tempdir().unwrap();
-        let script = r#"read launch; echo '{"event":"error","message":"no display"}'; exit 1"#;
-        let (windows, _) = windows(script, scratch.path());
-        assert_eq!(windows.open(&request(None)), Ok(WebWindowResult::Opened));
-        let closed = next_closed(&windows);
-        assert_eq!(closed.error.as_deref(), Some("no display"));
-        assert_eq!(closed.forward_id, None);
-
-        let (windows, _) = windows_crashing(scratch.path());
-        assert_eq!(windows.open(&request(None)), Ok(WebWindowResult::Opened));
-        let closed = next_closed(&windows);
-        assert!(
-            closed
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("The page window closed unexpectedly")),
-            "{closed:?}"
-        );
-    }
-
-    fn windows_crashing(scratch: &Path) -> (WebWindows, PathBuf) {
-        windows("read launch; exit 3", scratch)
     }
 
     /// A stand-in topology window: the user opens a node, and the window closes.
@@ -522,7 +381,8 @@ exit 0
     fn passes_a_theme_change_to_every_window() {
         let scratch = tempfile::tempdir().unwrap();
         let (windows, log) = windows(WINDOW, scratch.path());
-        assert_eq!(windows.open(&request(None)), Ok(WebWindowResult::Opened));
+        let request = crate::topology::tests::request();
+        assert_eq!(windows.open_topology(&request), Ok(WebWindowResult::Opened));
         windows.set_theme(&crate::topology::tests::theme());
         let commands = wait_for(&log.with_extension("commands"), "theme");
         let command: WebWindowCommand = serde_json::from_str(commands.trim()).unwrap();

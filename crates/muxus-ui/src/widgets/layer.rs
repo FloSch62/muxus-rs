@@ -69,6 +69,7 @@ pub fn modal_layer(
                         }
                     },
                 )
+                .child(crate::widgets::occlusion::occluder())
                 .child(crate::widgets::hover::hover_refresh("modal-layer-hover"))
                 .child(FocusTrap::new(
                     trap,

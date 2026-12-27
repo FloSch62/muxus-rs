@@ -15,6 +15,7 @@ mod tab_transfer;
 mod tab_views;
 mod tabs;
 mod web_open_in_browser;
+mod web_page_tabs;
 mod zz_layout_walk;
 
 /// The tab colours the tests give a tab: the red and the blue of the tab colour menu.

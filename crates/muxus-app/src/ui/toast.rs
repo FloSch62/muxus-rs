@@ -189,7 +189,13 @@ impl AppShell {
             .flex()
             .justify_center()
             // A press on the toast leaves the keyboard with the terminal (`keepFocusOnPress`).
-            .child(div().keep_focus_on_press().child(alert));
+            .child(
+                div()
+                    .relative()
+                    .keep_focus_on_press()
+                    .child(alert)
+                    .child(muxus_ui::widgets::occlusion::occluder()),
+            );
         // Above dialogs and menus, as MUI stacks its snackbar.
         Some(
             deferred(snackbar)

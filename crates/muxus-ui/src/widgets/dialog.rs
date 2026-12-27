@@ -342,6 +342,7 @@ impl RenderOnce for Modal {
             None => backdrop.items_center(),
         };
         let backdrop = backdrop
+            .child(crate::widgets::occlusion::occluder())
             .child(crate::widgets::hover::hover_refresh("modal-hover"))
             .child(FocusTrap::new(
                 self.key,

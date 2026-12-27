@@ -17,6 +17,7 @@ pub mod listbox;
 pub mod menu;
 pub mod menu_keyboard;
 pub mod meter;
+pub mod occlusion;
 pub mod pane_notice;
 pub mod panel_header;
 pub mod progress;

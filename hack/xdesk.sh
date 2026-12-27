@@ -25,7 +25,8 @@ case "$cmd" in
     mkdir -p "$dir/fb" "$dir/home/.config" "$dir/home/.local/share" "$dir/home/.cache" "$dir/home/.local/state" "$dir/run"
     chmod 700 "$dir/run"
     w=${size%x*}; h=${size#*x}
-    n=90; while [[ -e /tmp/.X11-unix/X$n ]]; do n=$((n + 1)); done
+    # A display is taken when its socket is listened on (it may have no file) or its lock is there.
+    n=90; while ss -xl 2>/dev/null | grep -q "X11-unix/X$n\b" || [[ -e /tmp/.X11-unix/X$n || -e /tmp/.X$n-lock ]]; do n=$((n + 1)); done
     setsid Xvfb ":$n" -screen 0 "$((w * scale))x$((h * scale))x24" -dpi $((96 * scale)) -fbdir "$dir/fb" -nolisten tcp >"$dir/xvfb.log" 2>&1 &
     echo $! >"$dir/pid"; echo "$n" >"$dir/display"; echo "$scale" >"$dir/scale"
     for _ in $(seq 100); do DISPLAY=":$n" xrdb -query >/dev/null 2>&1 && break; sleep 0.1; done

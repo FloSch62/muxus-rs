@@ -112,13 +112,88 @@ pub fn connect_target(
     })
 }
 
+/// How a host is opened (`OpenOptions` of `session-actions.ts`, as far as a saved page
+/// goes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// The page was given a place in the window, which it takes whatever it says about
+    /// browsers (`inTab`).
+    pub in_tab: bool,
+    /// Pages are shown in tabs here (`webTabsAvailable`). Without it a browser shows every
+    /// page.
+    pub page_tabs: bool,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            in_tab: false,
+            page_tabs: muxus_webview::AVAILABLE,
+        }
+    }
+}
+
+impl OpenOptions {
+    /// What is dropped or picked for a place in the window belongs there.
+    pub fn in_tab() -> Self {
+        Self {
+            in_tab: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// `fillsNewPane`: whether what opens now fills a pane that was just added: the tab named,
+/// or the one in front. What is picked for such a pane belongs there.
+fn fills_new_pane(tabs: &TabsState, tab_id: Option<&str>) -> bool {
+    let tab = match tab_id {
+        Some(id) => tabs.tab(id),
+        None => tabs.active_tab(),
+    };
+    tab.is_some_and(|tab| tab.new_pane.is_some())
+}
+
+/// `openWebTab`: the tab of this window that shows a saved page, when the tab in front is
+/// not one that still asks what to show.
+fn open_web_tab(tabs: &TabsState, host_id: &str) -> Option<String> {
+    if tabs
+        .active_tab()
+        .is_some_and(|active| is_empty_tab(active) || active.new_pane.is_some())
+    {
+        return None;
+    }
+    tabs.tabs
+        .iter()
+        .find(|tab| {
+            tab.tool.is_none()
+                && matches!(&tab.profile, Some(SessionProfile::Web(page))
+                    if page.profile_id.as_deref() == Some(host_id))
+        })
+        .map(|tab| tab.id.clone())
+}
+
 /// `connectManagedHost`: connect a listed host with its display name and color
 /// carried into the tab, preserving the visual cue after the sidebar is hidden.
+///
+/// A saved page that opens in a browser instead has no tab: the answer is empty, and the
+/// window hands the page over.
 pub fn connect_managed_host(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
     host: &ManagedHost,
     replace: Option<&str>,
+    now: Instant,
+) -> String {
+    connect_managed_host_with(tabs, guard, host, replace, OpenOptions::default(), now)
+}
+
+/// [`connect_managed_host`] with what `OpenOptions` says about a saved page.
+pub fn connect_managed_host_with(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    host: &ManagedHost,
+    replace: Option<&str>,
+    options: OpenOptions,
     now: Instant,
 ) -> String {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
@@ -132,11 +207,30 @@ pub fn connect_managed_host(
             connect_target(tabs, guard, &entry.alias, &title, replace, now)
         }
         ManagedHost::Profile(entry) => {
-            // A web page opens in its own browser window, never in a tab.
-            let Some(profile) = entry.profile.session_profile() else {
-                return String::new();
-            };
-            let profile = with_profile_id(profile, &entry.id);
+            if let muxus_core::protocol::SavedHostSessionProfile::Web(page) = &entry.profile {
+                // Only a build with page views shows a page in a tab; elsewhere a browser
+                // does.
+                if !options.page_tabs {
+                    return String::new();
+                }
+                // A page set to open in the browser does, unless it was given a place in
+                // the window.
+                if page.open_in_browser == Some(true)
+                    && !options.in_tab
+                    && !fills_new_pane(tabs, replace)
+                {
+                    return String::new();
+                }
+                // A page that is open comes to the front, unless a place was picked for
+                // another view of it.
+                if replace.is_none()
+                    && let Some(open) = open_web_tab(tabs, &entry.id)
+                {
+                    tabs.activate(&open);
+                    return open;
+                }
+            }
+            let profile = with_profile_id(entry.profile.to_session_profile(), &entry.id);
             let title = host.display_name().to_string();
             let key = format!("saved:{}:{}", entry.id, replace.unwrap_or(""));
             guard.launch_once(tabs, key, now, |tabs| {
@@ -156,9 +250,22 @@ pub fn connect_managed_host(
     id
 }
 
+/// What `openPageInItsBrowser` does once a browser took the page: the "New tab" it was
+/// picked in has nothing left to show. Whether a tab closed.
+pub fn close_picked_empty_tab(tabs: &mut TabsState, picked: Option<&str>) -> bool {
+    let Some(id) = picked else {
+        return false;
+    };
+    if !tabs.tab(id).is_some_and(is_empty_tab) {
+        return false;
+    }
+    tabs.close(id);
+    true
+}
+
 /// One host of `launchManagedHostGroup`: its profile, title and color for
-/// [`TabsState::launch_set`]. `None` for a web page, which opens in its own
-/// window next to the tabs rather than in one.
+/// [`TabsState::launch_set`]. A saved page is one of them where it opens in a tab; the
+/// pages a browser shows are taken out by the window before.
 pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::SessionSetEntry> {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
     Some(match host {
@@ -172,7 +279,7 @@ pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::Sessi
             color,
         },
         ManagedHost::Profile(entry) => crate::state::tabs::SessionSetEntry {
-            profile: with_profile_id(entry.profile.session_profile()?, &entry.id),
+            profile: with_profile_id(entry.profile.to_session_profile(), &entry.id),
             title: host.display_name().to_string(),
             color,
         },
