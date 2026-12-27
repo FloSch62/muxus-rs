@@ -157,7 +157,19 @@ pub fn popup_at(
         content: content.into_any_element(),
         modal: true,
         fade: None,
+        leaving: None,
     }
+}
+
+/// How much of a menu still shows that closed `gone` ago and takes `lasts` to fade out, or
+/// `None` once it is gone (`Fade` on its way out: the opacity goes over the whole of
+/// `transitionDuration`, eased as on the way in).
+pub fn fade_left(gone: std::time::Duration, lasts: std::time::Duration) -> Option<f32> {
+    if gone >= lasts {
+        return None;
+    }
+    let share = gone.as_secs_f32() / lasts.as_secs_f32();
+    Some(1. - crate::widgets::dialog::ease_in_out(share))
 }
 
 /// See [`popup`].
@@ -169,6 +181,7 @@ pub struct Popup {
     content: AnyElement,
     modal: bool,
     fade: Option<std::time::Duration>,
+    leaving: Option<f32>,
 }
 
 impl Popup {
@@ -183,6 +196,16 @@ impl Popup {
     /// once otherwise.
     pub fn fade_in(mut self, ms: u64) -> Self {
         self.fade = Some(std::time::Duration::from_millis(ms));
+        self
+    }
+
+    /// The menu has closed and is on its way out, `left` of it still showing (see
+    /// [`fade_left`]; MUI keeps a closed menu mounted until its `Fade` is through). What is
+    /// drawn is the picture of the menu where it was and nothing more: no press reaches its
+    /// rows or dismisses anything, a press beside it goes where it lands, and the keyboard
+    /// is not in it. Whoever shows it draws it again for every frame until nothing is left.
+    pub fn leaving(mut self, left: f32) -> Self {
+        self.leaving = Some(left.clamp(0., 1.));
         self
     }
 }
@@ -204,7 +227,7 @@ pub(crate) fn unused_frame_inset(window: &Window) -> Pixels {
 
 impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let content = match self.fade {
+        let content = match self.fade.filter(|_| self.leaving.is_none()) {
             Some(lasts) => div()
                 .id("menu-fade")
                 .child(self.content)
@@ -249,11 +272,41 @@ impl RenderOnce for Popup {
         // only snaps an element back once it leaves the window, so the menu
         // carries 16px of transparent room on the sides that face away from
         // its anchor point: the room is what gets snapped to the edge.
-        let mut surface = div().id("menu-surface").pr(px(16.));
+        let mut surface = div()
+            .id(if self.leaving.is_some() {
+                "menu-leaving-surface"
+            } else {
+                "menu-surface"
+            })
+            .pr(px(16.));
         surface = match self.corner {
             Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => surface.pt(px(16.)),
             _ => surface.pb(px(16.)),
         };
+        if let Some(left) = self.leaving {
+            // Laid out under a name of its own, the rows have none of the state they had as
+            // the open menu's: no list stands open off a row. The sheet over them takes the
+            // presses that would reach them.
+            return deferred(
+                placed.child(
+                    surface.child(
+                        div()
+                            .id("menu-leaving")
+                            .relative()
+                            .child(div().opacity(left).child(content))
+                            .child(
+                                div()
+                                    .id("menu-leaving-cover")
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude(),
+                            ),
+                    ),
+                ),
+            )
+            .with_priority(MENU_LAYER)
+            .into_any_element();
+        }
         if !self.modal {
             let outside = self.on_dismiss;
             return deferred(
