@@ -991,19 +991,14 @@ impl AppShell {
                 // the emulator a few microseconds per line, so pieces keep each
                 // turn on the UI thread short.
                 while !queue.is_empty() {
-                    let mut part = Vec::new();
-                    let mut part_bytes = 0;
-                    while let Some(event) = queue.front() {
-                        let len = match event {
-                            LinkEvent::Data(data) => data.len(),
-                            _ => 0,
-                        };
-                        if !part.is_empty() && part_bytes + len > OUTPUT_PIECE {
-                            break;
-                        }
-                        part_bytes += len;
-                        part.extend(queue.pop_front());
-                    }
+                    // While a row that scrolls away costs the terminal new memory, a piece
+                    // is cut by its line feeds too: thousands of short lines in one update
+                    // held the thread for milliseconds.
+                    let rows = this
+                        .read_with(cx, |this, cx| this.new_rows_per_write(&tab, cx))
+                        .ok()
+                        .flatten();
+                    let (part, part_bytes) = take_piece(&mut queue, rows);
                     let closed = part
                         .iter()
                         .any(|event| matches!(event, LinkEvent::Closed { .. }));
@@ -1128,6 +1123,13 @@ impl AppShell {
         if let Some(view) = self.terminal_of(tab_id) {
             view.update(cx, |view, cx| view.write_output(text.as_bytes(), cx));
         }
+    }
+
+    /// The most line feeds the next piece of a tab's output should carry, while its terminal
+    /// names a number (`Emulator::new_rows_per_write`).
+    fn new_rows_per_write(&self, tab_id: &str, cx: &muxus_ui::gpui_kit::App) -> Option<usize> {
+        let terminal = self.terminals.get(tab_id)?;
+        terminal.view.read(cx).emulator().new_rows_per_write()
     }
 
     /// The session pump's batch: output into the view, control messages into the tab.
@@ -2586,6 +2588,66 @@ fn push_split(queue: &mut VecDeque<LinkEvent>, event: LinkEvent) {
     }
 }
 
+/// The next piece of the queue, for one update: events up to [`OUTPUT_PIECE`] bytes of output
+/// and, when `rows` names a number, up to that many line feeds (output past the last of them
+/// stays queued). Returns the piece and the bytes of output in it.
+fn take_piece(queue: &mut VecDeque<LinkEvent>, rows: Option<usize>) -> (Vec<LinkEvent>, usize) {
+    let mut piece = Vec::new();
+    let mut bytes = 0;
+    let mut rows = rows.map(|rows| rows.max(1));
+    while let Some(event) = queue.front_mut() {
+        let LinkEvent::Data(data) = event else {
+            piece.extend(queue.pop_front());
+            continue;
+        };
+        if !piece.is_empty() && bytes + data.len() > OUTPUT_PIECE {
+            break;
+        }
+        let cut = match rows.as_mut() {
+            Some(left) => match line_feed_cut(data, *left) {
+                Ok(cut) => Some(cut),
+                Err(seen) => {
+                    *left -= seen;
+                    None
+                }
+            },
+            None => None,
+        };
+        match cut {
+            Some(cut) if cut < data.len() => {
+                let rest = data.split_off(cut);
+                bytes += cut;
+                piece.push(LinkEvent::Data(std::mem::replace(data, rest)));
+                break;
+            }
+            Some(_) => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+                break;
+            }
+            None => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+            }
+        }
+    }
+    (piece, bytes)
+}
+
+/// Where `data` is past its `count`th line feed, or how many line feeds it has when fewer.
+fn line_feed_cut(data: &[u8], count: usize) -> Result<usize, usize> {
+    let mut seen = 0;
+    for (at, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            seen += 1;
+            if seen == count {
+                return Ok(at + 1);
+            }
+        }
+    }
+    Err(seen)
+}
+
 fn queued_bytes(queue: &VecDeque<LinkEvent>) -> usize {
     queue
         .iter()
@@ -2739,5 +2801,71 @@ mod tests {
             screen(&term)[6..],
             ["program row 10", "[connection lost]", PROMPT, ""]
         );
+    }
+
+    /// What `take_piece` hands out of `events`, piece by piece: the output of each as text,
+    /// with a `!` where the channel ends.
+    fn pieces(events: Vec<LinkEvent>, rows: Option<usize>) -> Vec<String> {
+        let mut queue: VecDeque<LinkEvent> = events.into();
+        let mut out = Vec::new();
+        while !queue.is_empty() {
+            let (piece, bytes) = take_piece(&mut queue, rows);
+            let mut text = String::new();
+            let mut counted = 0;
+            for event in piece {
+                match event {
+                    LinkEvent::Data(data) => {
+                        counted += data.len();
+                        text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                    LinkEvent::Closed { .. } => text.push('!'),
+                    LinkEvent::Message(_) => text.push('?'),
+                }
+            }
+            assert_eq!(bytes, counted);
+            out.push(text);
+        }
+        out
+    }
+
+    #[test]
+    fn a_piece_of_output_ends_after_the_line_feeds_the_terminal_names() {
+        let data = |text: &str| LinkEvent::Data(text.as_bytes().to_vec());
+        // No number: the events as they come, up to the size of a piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n")], None),
+            ["1\n2\n3\n4\n"]
+        );
+        // Two line feeds a piece: cut inside an event and counted across events, nothing lost.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n5"), data("\n6")], Some(2)),
+            ["1\n2\n", "3\n4\n", "5\n6"]
+        );
+        // An event that ends with the last line feed goes whole, and ends the piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n"), data("3\n")], Some(2)),
+            ["1\n2\n", "3\n"]
+        );
+        // The end of the channel stays behind the output before it.
+        assert_eq!(
+            pieces(
+                vec![data("1\n2\n3"), LinkEvent::Closed { reason: None }],
+                Some(1)
+            ),
+            ["1\n", "2\n", "3!"]
+        );
+        assert_eq!(pieces(vec![data("1\n2\n")], Some(0)), ["1\n", "2\n"]);
+        // The size of a piece holds either way.
+        let big = vec![b'x'; OUTPUT_PIECE - 1];
+        for rows in [None, Some(5)] {
+            let sizes: Vec<usize> = pieces(
+                vec![LinkEvent::Data(big.clone()), data("ab"), data("c")],
+                rows,
+            )
+            .iter()
+            .map(String::len)
+            .collect();
+            assert_eq!(sizes, [OUTPUT_PIECE - 1, 3]);
+        }
     }
 }
