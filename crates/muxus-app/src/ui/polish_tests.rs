@@ -745,3 +745,103 @@ fn the_copy_of_a_dragged_tab_is_drawn_in_pieces_that_do_not_lie_over_one_another
     drag(None, cx);
     assert!(piece("surface", &tiled[0], cx).is_none());
 }
+
+/// A management workbench asks for no keyboard when its tab comes to the front: `active` of
+/// `ManagementViewImpl.tsx` only says whose Ctrl+Enter sends the request. So it needs no
+/// other way to come to the front when the tab before it closed by itself, as a remote
+/// desktop has one (`leavesKeyboard` in `RemoteDesktopViewImpl.tsx`). The same here: the
+/// keyboard stays where it is, whether the tab was chosen or came by itself.
+#[gpui::test]
+fn a_management_view_takes_no_keyboard_when_its_tab_comes_to_the_front(cx: &mut TestAppContext) {
+    use muxus_ui::gpui_kit::Focusable;
+
+    use crate::ui::session_views::SessionView;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["box"], cx);
+    let terminal = ids[0].clone();
+    // Nothing listens there: the view is all that is looked at.
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let managed = window
+        .update(cx, |shell, _, cx| {
+            shell.prefs.auto_reconnect_remote = false;
+            let profile = serde_json::from_value(serde_json::json!({
+                "kind": "netconf",
+                "host": "127.0.0.1",
+                "port": free,
+            }))
+            .expect("a NETCONF profile");
+            let managed = shell.tabs.open(profile, "router");
+            shell.tabs.activate(&terminal);
+            shell.tabs_changed(cx);
+            managed
+        })
+        .unwrap();
+    frames(&window, cx);
+    let in_view = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                let view = shell.session_views.get(&managed).expect("the view");
+                let SessionView::Management(view) = &view.view else {
+                    panic!("a management view");
+                };
+                view.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap()
+    };
+    let front = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap()
+    };
+    // Chosen: by a shortcut, which changes the tab in front and nothing else.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.tabs.activate(&managed);
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(front(cx).as_deref(), Some(managed.as_str()));
+    assert!(!in_view(cx));
+
+    // By itself: the terminal's tab is in front, someone types elsewhere in the window, and
+    // the tab closes by itself.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.tabs.activate(&terminal);
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    // A place of the window: what is not in it cannot keep the keyboard.
+    let elsewhere = window
+        .update(cx, |shell, window, cx| {
+            let settings = muxus_app::state::sidebar_rail::RailItemId::Button(
+                muxus_app::state::sidebar_rail::RailAction::Settings,
+            );
+            let elsewhere = shell.rail_focus(settings, cx);
+            window.focus(&elsewhere, cx);
+            elsewhere
+        })
+        .unwrap();
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| {
+            assert!(elsewhere.is_focused(window));
+            shell.tab_closes_by_itself(&terminal, window, cx);
+            shell.request_close_tabs(vec![terminal.clone()], window, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(front(cx).as_deref(), Some(managed.as_str()));
+    assert!(!in_view(cx));
+    let kept = window
+        .update(cx, |_, window, _| elsewhere.is_focused(window))
+        .unwrap();
+    assert!(kept, "whoever types elsewhere goes on typing there");
+}
