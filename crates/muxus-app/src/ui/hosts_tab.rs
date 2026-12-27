@@ -204,7 +204,12 @@ impl AppShell {
                     view.update(cx, |tab, cx| tab.clear_search(window, cx));
                 }
             }
-            HostsTabEvent::OpenLocalTerminal { .. } => self.open_local(None, cx),
+            // An ordinary terminal where that was asked for, whatever new terminals are
+            // set to be.
+            HostsTabEvent::OpenLocalTerminal { plain: true } => {
+                self.open_plain_terminal(&NewOn::Local, cx)
+            }
+            HostsTabEvent::OpenLocalTerminal { plain: false } => self.open_local(None, cx),
             HostsTabEvent::QuickConnect(target) => self.on_hosts_panel_action(
                 SidebarAction::OpenTypedHost {
                     target,
