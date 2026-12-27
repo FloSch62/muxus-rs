@@ -123,7 +123,7 @@ piece is built and tested here and still has to be mounted by the window (see
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Local sessions: the browser of a local terminal shows this computer's files and follows the shell's folder | file-browser.ts (`fileBrowserConnection`), layout/Sidebar.tsx | done | the folder of PowerShell, tmux and WSL shells is what the terminal packages report as the tab's `terminal_cwd`; that of a shell in a WSL distribution is kept as its Windows path (`\\wsl.localhost\<name>\…`, `hosts::wsl::followed_cwd`), which cannot be run here |
-| Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | partial | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported for what is here): this computer, the same server in another folder, and the open sessions. Missing: saved hosts in the picker, connecting to one for the side, and *Reconnect* — they need the window's sign-in prompts |
+| Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | done | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported): this computer, the same server in another folder, the open sessions and the saved hosts. A saved host picked under *Show beside* is connected for the side alone, its sign-in questions (password, passphrase, host key, one-time code) are asked in the window the side is in, and *Reconnect* on the status page tries again. The second side belongs to its window (`SftpServices` no longer carries one for all windows) |
 | Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported |
 | One click opens, or a double click by a setting | sftp-view.ts (`fileOpenGesture`) | done | the setting is read through `browser_prefs.rs` (keys `fileBrowserView`, `fileBrowserOpenGesture`, `fileBrowserLocalSide` of `prefs.extra` until the store has typed fields); its row in the settings is the settings package's |
 | Keyboard: arrows (Left and Right open and close a folder of the tree), Home/End, Page Up/Down, Enter, Backspace for the folder above, F2, typing a name's start, Ctrl/Cmd+A, Esc, Delete | components/files/FileListing.tsx | done | `view.rs` (`moved_cursor`, `type_ahead_index`), `panel/listing.rs`, `selection.rs`; sftp-selection.test.ts ported |
@@ -133,8 +133,8 @@ piece is built and tested here and still has to be mounted by the window (see
 | A panel of the sidebar only, with the 0.18 header | file-browser.ts, layout/Sidebar.tsx, SftpPanel.tsx (`PanelHeader`) | done | the sheet theme and 30px fields in the sidebar |
 | *Fill the window* and Esc | layout/Sidebar.tsx (`fullView`) | partial | the browser's part is done (`SftpPanelEvent::FullChanged`, `DockedFileBrowser::set_full`). window: drawn for now as a sheet over the window from `ui/sftp.rs`; the 0.18 sidebar's `fullView` replaces it |
 | The file browser as a tool pane in a tab | components/ToolPane.tsx | partial | `tool_pane.rs`: `files_tool_pane` builds the browser (no title row of its own, `SftpPanel::header_actions` for the pane's heading). window: the tool tab, its notices (*Connecting…*, *This host offers no SFTP*) and keeping `place_now()` are not there |
-| Rename selects the name without its extension | components/files/file-targets.ts (`renamedPart`) | partial | `file_targets::renamed_part` ported and tested; the prompt still selects the whole name |
-| Files dropped from the desktop onto a folder row go into that folder | files-drag.ts | missing | they go into the folder on show; entries dragged from the other side do go into the folder row |
+| Rename selects the name without its extension | components/files/file-targets.ts (`renamedPart`) | done | the prompt opens with `file_targets::renamed_part` selected (`PromptOptions::initial_selection`): a folder's whole name, a file's name up to its last dot, a dot file whole (`panel/tests.rs`) |
+| Files dropped from the desktop onto a folder row go into that folder | files-drag.ts | done | the row under the pointer is marked and named in the hint while the files are over it, and takes them; anywhere else they go into the folder on show (`panel/listing.rs`, `panel/tests.rs`) |
 
 ### Previews and opening
 
@@ -142,8 +142,9 @@ piece is built and tested here and still has to be mounted by the window (see
 |---|---|---|---|
 | Which files are shown as themselves, what is said of one that is not | client/src/file-preview.ts | done | `file_preview.rs`; file-preview.test.ts ported |
 | Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`. The engine has no zoom cursors (a hand), smooths an enlarged picture instead of showing its pixels, and an SVG gets no squares |
-| Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | partial | TTF and OTF in the file's own family, weight and slant. WOFF and WOFF2 get the page below: the text system does not read them |
-| Sound, video, PDF | components/FilePreview.tsx (`AudioViewer`, `VideoViewer`, `PdfViewer`) | partial | no player and no reader in this app: the page below with the same actions, saying *Sound and video are left to your own programs.* / *PDFs are left to your own programs.* |
+| Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | done | TTF and OTF in the file's own family, weight and slant. A WOFF or WOFF2 file is unpacked into the font it wraps (`wuff` 0.2.10, pure Rust) and shown the same way; one that does not unpack gets the page below, as a font Chromium cannot load does upstream |
+| PDF | components/FilePreview.tsx (`PdfViewer`: a frame with Chromium's own reader) | done | The reader is rebuilt as Electron 45.8.2 shows it. `pdf.rs`: the document through `hayro` 0.10.0 (pure Rust), Chromium's page layout (single and two-up, insets, the 4px between pages), fitting, the zoom steps, the device pixels a page and its shadow land on, the words of *Document properties*; tested. `pdf_view/`: the toolbar (sidebar, title, page number, zoom, fit, rotate, download, the menu), the thumbnails, the pages in a room that scrolls, the keys and Ctrl+wheel, *Two page view*, *Show annotations*, *Document properties*, the password dialog and the dialog for a file that is no PDF (`tests/it/ui_pdf_reader.rs`, `ui_previews.rs`). Sizes, colors, the icons and the Roboto font are the reader's own. What differs is under [The PDF reader](#the-pdf-reader) |
+| Sound, video | components/FilePreview.tsx (`AudioViewer`, `VideoViewer`) | partial | no player in this app yet: the page below with the same actions, saying *Sound and video are left to your own programs.* |
 | The page for a binary, non-UTF-8 or too large file: *Open with default program*, *Open with…*, *Show in file manager*, *Download*, *Open as text* | components/FilePreview.tsx (`FileFallback`), RemoteEditorWorkspace.tsx | done | `preview_page.rs` with the header of 0.18 (reload, open, download, save, close) and the bar while a file loads. window: a view for the editor's tab strip, not registered there yet |
 | This computer's files open in your programs where they are | client/src/local-open.ts (`openLocalFile`) | done | no copy is made |
 | The temporary editor tab of a single click | state/tabs.ts (`previewPath`) | other package | the browser sends `SftpPanelEvent::PreviewFile`; the tab is the editor package's |
@@ -171,14 +172,15 @@ eye; they have no reference picture.
 
 ### What the window still has to do
 
+Done since: `preview_page::FilePreviewPage` is a tab kind of the editor's strip
+(`preview_tab::register_preview_tabs`, called from `ui/features.rs`), opened as the temporary
+tab on `SftpPanelEvent::PreviewFile`, in the main window and in the file browser window.
+
 - Mount `background_transfers::background_transfer_progress(cx)` at the bottom left of the
   window; `ui/sftp.rs` draws it inside the terminal box until then.
 - Replace the sheet `ui/sftp.rs` draws for *Fill the window* (`AppShell.sftp.full`) by the
   0.18 sidebar's `fullView`, and its `sidebar_panel_open: true` by the sidebar's own state.
 - Open a tool tab for files with `tool_pane::files_tool_pane` and keep its `place_now()`.
-- Register `preview_page::FilePreviewPage` with the editor's tab strip (`shows_file`,
-  `also_text`, `stands_in_for` say which files it takes) and open a temporary tab on
-  `SftpPanelEvent::PreviewFile`.
 - Call `download_file::Partials::shared().remove_all()` at quit.
 - Settings: the row for the opening click; remove 0.15's *file browser position* row. When the
   store has typed fields for the three keys above, `browser_prefs.rs` switches to them (its
@@ -218,6 +220,29 @@ The sidebar and window scenes have no reference shots; they were checked by eye.
   SFTP session, and folders are picked with the desktop's chooser.
 - **An upload's error is shown at once** without the `Connection: close` the HTTP route needed.
 
+### The PDF reader
+
+Compared with captures of the client at device scale 2 in fourteen states (one and two pages
+a row, turned, 95% to 300%, the sidebar open and shut, the menu, the properties, the password
+and the error dialog, light and dark): 0.2% to 0.5% of the pixels differ by more than 24/255,
+3.4% on a page full of text. What differs:
+
+- **The pages are drawn by hayro, not PDFium.** Positions and sizes coincide to the pixel;
+  the edges of letters are smoothed differently, and a font the file does not embed is
+  replaced by another face (a Helvetica-Bold heading is about 1.5% narrower at 300%).
+- **Draw, Undo, Redo and Print are drawn disabled.** The client's reader draws ink onto the
+  pages and saves it into the file, and prints through the system's print dialog. Nothing
+  here writes annotations into a PDF, and GPUI 0.3.0 has no way to the print dialogs
+  (`gpui::Platform` has no printing). *Present* is disabled in the client too.
+- **No text selection, search, links, form fields or outline.** hayro draws pages; it gives
+  no positions of the text or of the links on them.
+- **The reader speaks English.** Chromium words its reader in the system's language.
+- **The sidebar's state** is kept while the app runs, as the client keeps it for the
+  session; it slides in and out in the client and changes at once here.
+- **The title of a document without one** is the generated name of the blob, as in the
+  client (a new one each time the file is loaded).
+- The rounded lower corners in the client's captures are the window's panel, not the reader.
+
 ## Needs from other crates
 
 - `muxus-session`: `Backend::sftp_upload` cannot be cancelled (it spawns the
@@ -234,6 +259,12 @@ The sidebar and window scenes have no reference shots; they were checked by eye.
 range extraction of gpui-component 0.7.3
 (`src/highlighter/input_adapter.rs`, Apache-2.0). Monaco's language aliases
 and theme colors (MIT) were used as data.
+
+The PDF reader's icons are Chromium's (`assets/icons/PdfReader*.svg`, BSD-3-Clause,
+`assets/icons/LICENSE-chromium.txt`; `hack/extract_pdf_reader_assets.mjs` reads them from the
+client's Electron), its font is Roboto (`assets/fonts/Roboto-400.woff2`, `Roboto-500.woff2`,
+Apache-2.0, `assets/fonts/Roboto-LICENSE.txt`). `hayro` and `wuff` are MIT OR Apache-2.0; their
+texts are in `packaging/licenses`.
 
 ## Integration pass
 
