@@ -1085,8 +1085,8 @@ impl Core {
         self.term.grid.cursor.should_wrap = false;
     }
 
-    /// Scroll a region that starts on the first row of the primary screen up by `count` rows,
-    /// past the scrollback. False where the engine's own scroll feeds no scrollback either.
+    /// Scroll a region that starts on the first row of a screen with lines above it up by
+    /// `count` rows, past those lines. False where the engine's own scroll feeds no scrollback either.
     fn drop_from_top(&mut self, count: usize) -> bool {
         if self.limit() == 0 {
             // The engine's scroll leaves the last of the rows in its extra line, which is
@@ -1120,7 +1120,7 @@ impl Core {
         if self.term.history_size() > 0 {
             self.term.grid[pos(-1, last)].set_wrapline(into);
         } else {
-            self.marks.first[0] = into;
+            self.marks.first[usize::from(self.is_alt_screen())] = into;
         }
         if count <= bottom {
             // Blank rows came in at the bottom: the first of them continues nothing.
