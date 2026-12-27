@@ -19,7 +19,6 @@ use super::preview_page::{
     FilePreviewPage, FilePreviewRequest, Hook, PreviewHooks, Refused, also_text, shows_file,
     stands_in_for,
 };
-use super::services::services;
 
 /// What this module keeps for the whole app.
 #[derive(Default)]
@@ -58,15 +57,7 @@ pub fn name_editor_host(tab_id: &str, host: Option<String>, cx: &mut App) {
 fn host_of(tab_id: &str, cx: &App) -> Option<String> {
     cx.try_global::<PreviewTabs>()
         .and_then(|tabs| tabs.hosts.get(tab_id).cloned())
-        .or_else(|| {
-            services(cx)
-                .side
-                .read(cx)
-                .tabs()
-                .iter()
-                .find(|tab| tab.id == tab_id)
-                .map(|tab| tab.title.clone())
-        })
+        .or_else(|| super::file_side::tab_title(tab_id, cx))
 }
 
 /// The page the editor of `tab_id` shows for `path`, while that tab is open.

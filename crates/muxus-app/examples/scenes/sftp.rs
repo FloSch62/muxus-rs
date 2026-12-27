@@ -18,7 +18,10 @@
 //! `MUXUS_PREVIEW=picture|font|pdf|binary`.
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
-//! computer's files on the second side.
+//! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the
+//! scene's SSH configuration the window connects to by itself: `host:db-01` is not there
+//! (the reason and "Reconnect"), `host:web-01` asks for a password nobody gives (still
+//! connecting). `MUXUS_SFTP_PICKER=1` opens "Show beside" with the saved hosts.
 //!
 //! `MUXUS_EDITOR_FILE=<local file>` copies that file into the remote home and
 //! opens it in the `remote-editor` scene instead of `docker-compose.yml`.
@@ -31,7 +34,7 @@ use muxus_app::features::sftp::dialogs::DialogHost;
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
 };
-use muxus_app::features::sftp::file_side::FileSideSession;
+use muxus_app::features::sftp::file_side::{FileSideHost, FileSideSession};
 use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
 use muxus_app::features::sftp::placement::SftpPlace;
 use muxus_app::features::sftp::preview_page::{
@@ -252,6 +255,8 @@ pub(super) fn start_demo(scratch: &Path, with_second: bool) -> Demo {
             )
         })
         .collect();
+    // A host nothing answers for: what a side says that could not connect.
+    let config = format!("{config}Host db-01\n  HostName 127.0.0.1\n  User postgres\n  Port 1\n");
     std::fs::write(home.join(".ssh/config"), config).unwrap();
     let mut options = BackendOptions::sandbox(scratch.join("data"), &home);
     options.runtime = RuntimeChoice::Handle(runtime.handle().clone());
@@ -547,9 +552,23 @@ pub fn main() {
                         }
                     }
                 });
-                if filled || std::env::var("MUXUS_SFTP_SECOND").is_ok() {
+                let beside = std::env::var("MUXUS_SFTP_SECOND").ok();
+                if let Some(alias) = beside
+                    .as_deref()
+                    .and_then(|side| side.strip_prefix("host:"))
+                {
+                    let host = FileSideHost {
+                        key: format!("ssh:{alias}"),
+                        label: alias.into(),
+                        profile: muxus_core::protocol::SshProfile::new(alias),
+                    };
+                    let side = panel.read(cx).side_store().clone();
+                    side.update(cx, |side, cx| side.show_host(host, None, cx));
+                    panel.update(cx, |panel, cx| panel.set_second_side(true, cx));
+                } else if filled || beside.is_some() {
                     if let Some(second) = second.clone() {
-                        services::services(cx).side.update(cx, |side, cx| {
+                        let side = panel.read(cx).side_store().clone();
+                        side.update(cx, |side, cx| {
                             side.show_session(
                                 &FileSideSession {
                                     conn_id: second,
@@ -562,6 +581,15 @@ pub fn main() {
                         });
                     }
                     panel.update(cx, |panel, cx| panel.set_second_side(true, cx));
+                }
+                if std::env::var("MUXUS_SFTP_PICKER").is_ok() {
+                    // Under the button that changes what the second side shows.
+                    let panel = panel.clone();
+                    window.defer(cx, move |window, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.open_side_picker(point(px(16.), px(92.)), window, cx)
+                        });
+                    });
                 }
                 let dialogs = cx.new(|_| DialogHost::new());
                 sftp::local_open::install_dialog_host(dialogs.clone(), cx);

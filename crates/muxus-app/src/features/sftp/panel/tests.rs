@@ -548,7 +548,8 @@ fn a_side_whose_connection_is_gone_shows_no_files(cx: &mut TestAppContext) {
 
     let panel = local_panel(cx);
     panel.update(cx, |panel, window, cx| {
-        services(cx).side.update(cx, |side, cx| {
+        let store = panel.side_store().clone();
+        store.update(cx, |side, cx| {
             side.show_session(
                 &FileSideSession {
                     conn_id: "gone".into(),
@@ -561,17 +562,14 @@ fn a_side_whose_connection_is_gone_shows_no_files(cx: &mut TestAppContext) {
         });
         panel.set_second_side(true, cx);
         panel.sync_sides(window, cx);
-        let side = services(cx).side.read(cx).side().clone();
+        let side = store.read(cx).side().clone();
         assert_eq!(side.status, FileSideStatus::Lost);
         assert_eq!(side.status_text(), "The connection was lost.");
         assert!(panel.second_side().is_none());
         assert!(panel.peer.is_none());
         // Hiding the side lets go of what it showed: this computer's files are next.
         panel.set_second_side(false, cx);
-        assert_eq!(
-            services(cx).side.read(cx).side().key,
-            LOCAL_FILES_CONNECTION
-        );
+        assert_eq!(store.read(cx).side().key, LOCAL_FILES_CONNECTION);
     });
 }
 
@@ -851,4 +849,78 @@ fn a_drag_that_leaves_marks_no_folder(cx: &mut TestAppContext) {
         .unwrap();
     visual.run_until_parked();
     assert_eq!(marked(&mut visual), None);
+}
+
+/// A saved host is picked in "Show beside": the window connects to it by itself, says why
+/// it could not, and tries again on "Reconnect".
+#[gpui::test]
+fn a_saved_host_is_connected_beside_and_again_when_asked(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, VisualTestContext};
+    use muxus_core::api::SshConfigResponse;
+
+    use super::super::file_side::tests::Fake;
+    use super::super::file_side::{FileSideStatus, SideChoice, file_side_host};
+
+    let panel = local_panel(cx);
+    let links = Rc::new(Fake::default());
+    let store = panel.update(cx, |panel, _, cx| {
+        let store = panel.side_store().clone();
+        store.update(cx, |store, _| store.use_links(links.clone()));
+        let config = SshConfigResponse {
+            path: "/c".into(),
+            files: vec!["/c".into()],
+            hosts: vec![crate::hosts::test_support::ssh_host("web", None)],
+            error: None,
+        };
+        panel.set_side_hosts(Some(config), Vec::new(), cx);
+        store
+    });
+    // The picker offers the host; taking it shows the second side, which connects.
+    let host = panel.update(cx, |panel, window, cx| {
+        let choices = panel.side_choices(cx);
+        let host = choices
+            .hosts
+            .iter()
+            .flat_map(|group| &group.hosts)
+            .find_map(file_side_host)
+            .expect("a host to pick");
+        assert_eq!(host.label, "web");
+        panel.pick_side(SideChoice::Host(Box::new(host.clone())), window, cx);
+        assert!(panel.shows_second_side(cx));
+        host
+    });
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let side = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        store.read_with(visual, |store, _| store.side().clone())
+    };
+    let now = side(&mut visual);
+    assert_eq!(now.status, FileSideStatus::Connecting);
+    assert_eq!(now.status_text(), "Connecting to web…");
+    assert_eq!(links.dials.borrow()[0].profile, host.profile);
+    // Nothing to press while it connects.
+    assert!(visual.debug_bounds("sftp-side-reconnect").is_none());
+
+    links.dials.borrow()[0]
+        .answer
+        .try_send(Err("no route to host"))
+        .unwrap();
+    let now = side(&mut visual);
+    assert_eq!(now.status, FileSideStatus::Lost);
+    assert_eq!(now.status_text(), "no route to host");
+    let reconnect = visual
+        .debug_bounds("sftp-side-reconnect")
+        .expect("Reconnect under the reason");
+    visual.simulate_click(reconnect.center(), Modifiers::none());
+    assert_eq!(side(&mut visual).status, FileSideStatus::Connecting);
+    assert_eq!(links.dials.borrow().len(), 2);
+    assert_eq!(links.dials.borrow()[1].profile, host.profile);
+    // Hiding the side gives the connection up.
+    panel
+        .window
+        .update(&mut visual, |panel, _, cx| panel.set_second_side(false, cx))
+        .unwrap();
+    visual.run_until_parked();
+    assert!(links.dials.borrow()[1].aborted.get());
 }
