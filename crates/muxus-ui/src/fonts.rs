@@ -6,6 +6,10 @@
 //! font the client bundles, one per weight, each carrying its exact
 //! `usWeightClass`; requesting `FontWeight(450.)` matches the 450 face.
 //!
+//! The client ships no italic Inter: Chromium draws `font-style: italic` with the upright
+//! face slanted by a quarter (Skia's text skew). GPUI does not slant a face, so each weight
+//! has an `-Italic` file that is the upright one with that slant in its outlines.
+//!
 //! Nothing here needs a font of the machine: the component layer is started with the bundled
 //! families named ([`crate::init_with_theme`]), and a family that is not bundled is asked
 //! for only where the machine has it ([`installed`], [`installed_stack`],
@@ -46,6 +50,14 @@ pub fn bundled() -> Vec<Cow<'static, [u8]>> {
         font!("Inter-650.ttf"),
         font!("Inter-700.ttf"),
         font!("Inter-800.ttf"),
+        font!("Inter-400-Italic.ttf"),
+        font!("Inter-450-Italic.ttf"),
+        font!("Inter-500-Italic.ttf"),
+        font!("Inter-550-Italic.ttf"),
+        font!("Inter-600-Italic.ttf"),
+        font!("Inter-650-Italic.ttf"),
+        font!("Inter-700-Italic.ttf"),
+        font!("Inter-800-Italic.ttf"),
         font!("JetBrainsMono-400.ttf"),
         font!("JetBrainsMono-500.ttf"),
         font!("JetBrainsMono-700.ttf"),
