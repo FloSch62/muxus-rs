@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
+use muxus_core::environments::{EnvironmentProblem, EnvironmentProvider, HostEnvironment};
 use muxus_core::protocol::SshProfile;
 use muxus_core::rex::{RexEnvironment, RexSession, SessionServer};
 use muxus_core::tmux::TmuxEnvironment;
@@ -203,6 +204,41 @@ impl<T> Found<T> {
 pub struct KeptFound {
     pub rex: Found<RexEnvironment>,
     pub tmux: Found<TmuxEnvironment>,
+}
+
+impl KeptFound {
+    /// What a reading of everything a host runs said of its session servers (the end of
+    /// `readHost` in `client/src/environments.ts`): a server that is listed was read, one
+    /// the reading had trouble with keeps what was known of it, and any other is not there.
+    pub fn of_reading(environments: &[HostEnvironment], problems: &[EnvironmentProblem]) -> Self {
+        let unread = |provider: EnvironmentProvider| {
+            problems.iter().any(|problem| problem.provider == provider)
+        };
+        let rex = environments
+            .iter()
+            .find_map(|environment| match environment {
+                HostEnvironment::Rex(rex) => Some(rex),
+                _ => None,
+            });
+        let tmux = environments
+            .iter()
+            .find_map(|environment| match environment {
+                HostEnvironment::Tmux(tmux) => Some(tmux),
+                _ => None,
+            });
+        Self {
+            rex: match rex {
+                Some(rex) => Found::Read(rex.clone()),
+                None if unread(EnvironmentProvider::Rex) => Found::Unread,
+                None => Found::Absent,
+            },
+            tmux: match tmux {
+                _ if unread(EnvironmentProvider::Tmux) => Found::Unread,
+                Some(tmux) => Found::Read(tmux.clone()),
+                None => Found::Absent,
+            },
+        }
+    }
 }
 
 /// Where a session is put beside another of its host.

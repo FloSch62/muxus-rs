@@ -761,6 +761,9 @@ pub struct RexHub {
     /// Connections that stay whatever is on screen, by host key: the lists show a host's
     /// sessions whether or not a tab is open to it, and read them over these.
     kept: HashMap<String, Kept>,
+    /// The connections the Workloads panel dialed, by host key: a host's sessions are read
+    /// over one while the panel holds it (`dials` of `client/src/environments.ts`).
+    panel: HashMap<String, String>,
     keeping: HashMap<String, Keeping>,
     quiet_tries: HashMap<String, QuietTries>,
     quiet_running: usize,
@@ -817,6 +820,7 @@ impl RexHub {
             last_readings: HashMap::new(),
             news_reads: HashMap::new(),
             kept: HashMap::new(),
+            panel: HashMap::new(),
             keeping: HashMap::new(),
             quiet_tries: HashMap::new(),
             quiet_running: 0,
@@ -899,8 +903,30 @@ impl RexHub {
             return false;
         }
         host.profile.is_none()
+            || self.panel.contains_key(&host.key)
             || self.kept.contains_key(&host.key)
             || live_connection_for(&self.live, host).is_some()
+    }
+
+    /// The connections kept to hosts for their sessions, by host key, for whoever else may
+    /// read over them.
+    pub fn kept_connections(&self) -> HashMap<String, String> {
+        self.kept
+            .iter()
+            .map(|(key, kept)| (key.clone(), kept.conn_id.clone()))
+            .collect()
+    }
+
+    /// Whether the lists show the host's sessions and are to keep them current
+    /// (`keepsRexCurrent`).
+    pub fn keeps_rex_current(&self, key: &str) -> bool {
+        self.keeps_current(key)
+    }
+
+    /// The connections the Workloads panel holds, whenever they changed: a host's sessions
+    /// are read over one of them rather than over a login of their own.
+    pub fn set_panel_connections(&mut self, panel: HashMap<String, String>) {
+        self.panel = panel;
     }
 
     /// Where to run a host's tools over what is connected already (`environmentSource`
@@ -914,6 +940,9 @@ impl RexHub {
         }
         if let Some(live) = live_connection_for(&self.live, host) {
             return Some(EnvironmentSource::ssh(live));
+        }
+        if let Some(dialed) = self.panel.get(&host.key) {
+            return Some(EnvironmentSource::ssh(dialed.clone()));
         }
         self.kept
             .get(&host.key)
@@ -1104,6 +1133,10 @@ impl RexHub {
     pub fn remember(&mut self, host: &EnvironmentHost, found: &KeptFound, cx: &mut Context<Self>) {
         let now = self.now();
         self.change_hosts(cx, |hosts| hosts.remember(host, found, now));
+        // It was read just now, so it is connected.
+        if self.hosts.hosts.contains_key(&host.key) {
+            self.set_link(&host.key, RexLink::new(RexLinkState::Live), cx);
+        }
     }
 
     /// The list itself, for a case to arrange what an earlier run or look left behind.
