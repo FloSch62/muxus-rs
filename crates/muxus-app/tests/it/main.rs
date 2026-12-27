@@ -24,6 +24,7 @@ mod ui_rex;
 mod ui_scripts;
 mod ui_settings_window;
 mod ui_sftp;
+mod ui_sftp_window;
 mod ui_shared_sessions;
 mod ui_source_control;
 mod workspace_persistence;
