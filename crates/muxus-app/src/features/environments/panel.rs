@@ -561,6 +561,12 @@ impl EnvironmentsPanel {
         &self.expansion
     }
 
+    /// Open or close a line by its key, as a click on it does.
+    pub fn set_open(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        self.expansion.insert(key.to_string(), open);
+        cx.notify();
+    }
+
     /// What a line's own choice says, whatever a search shows (`stored`).
     pub(super) fn stored(&self, key: &str, fallback: bool) -> bool {
         self.expansion.get(key).copied().unwrap_or(fallback)

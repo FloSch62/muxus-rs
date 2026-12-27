@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use muxus_core::environments::HostEnvironment;
 use muxus_core::rex::SessionServer;
-use muxus_ui::gpui_kit::{AnyElement, Context, Task, Window};
+use muxus_ui::gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Task, Window, div,
+};
 
 use super::model::{EnvironmentHost, EnvironmentKind};
 use super::panel::{EnvironmentsPanel, EnvironmentsPanelEvent, MenuEntry, PanelAction};
@@ -83,15 +85,21 @@ impl EnvironmentsPanel {
         cx.notify();
     }
 
+    /// A button of a line or of the heading. A test finds it by `kept:` and its id.
     fn kept_button(&self, id: String, button: &LineButton, cx: &mut Context<Self>) -> AnyElement {
-        self.line_action(
-            id,
-            button.label,
-            button.icon,
-            PanelAction::Kept(Box::new(button.request.clone())),
-            false,
-            cx,
-        )
+        let named = format!("kept:{id}");
+        div()
+            .flex_none()
+            .debug_selector(move || named)
+            .child(self.line_action(
+                id,
+                button.label,
+                button.icon,
+                PanelAction::Kept(Box::new(button.request.clone())),
+                false,
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn kept_line(&self, section: &Section, line: KeptLine, cx: &mut Context<Self>) -> AnyElement {

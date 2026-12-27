@@ -23,6 +23,7 @@ use super::model::{
     discovery_enabled_for, environment_badges, live_connection_for,
 };
 use crate::features::forwarding::start::{DialAnswer, DialPrompt};
+use crate::features::rex::sessions::KeptReading;
 use crate::model::{SavedHostProfile, SshHostEntry, SshProfile};
 
 /// What the hub reads of its window.
@@ -488,6 +489,33 @@ impl EnvironmentsHub {
                 problems: Some(Vec::new()),
                 sampled_at: Some(Some(sampled_at)),
                 automatic: Some(false),
+            },
+        );
+        cx.notify();
+    }
+
+    /// A host's Rex and tmux were read alone (`RexHubEvent::Read`): what they said takes the
+    /// place of their last reading in the host's entry, where there is one (the end of
+    /// `refreshRex`).
+    pub fn show_kept_reading(
+        &mut self,
+        host: &EnvironmentHost,
+        reading: &KeptReading,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.entry(&host.key) else {
+            return;
+        };
+        let (environments, problems) = reading.panel_after(&entry.environments, &entry.problems);
+        if environments == entry.environments && problems == entry.problems {
+            return;
+        }
+        self.store.update(
+            host,
+            EntryPatch {
+                environments: Some(environments),
+                problems: Some(problems),
+                ..EntryPatch::default()
             },
         );
         cx.notify();
