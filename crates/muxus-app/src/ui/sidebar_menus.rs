@@ -12,7 +12,7 @@ use muxus_app::features::environments::model::{
 };
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
-use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
+use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host_found};
 use muxus_app::features::rex::actions::can_rename_rex_terminal;
 use muxus_app::features::rex::save_host::typed_target;
 use muxus_app::features::settings::SettingsPrefs;
@@ -1816,6 +1816,23 @@ impl SessionSidebar {
             .map_or(&[], |sessions| sessions.tab_ids.as_slice())
     }
 
+    /// What the + of a row does where new terminals are of `kind`. `kept` is what the panel
+    /// lists of the host. A host that keeps nothing yet is not listed, and what was found on
+    /// it still says what its + offers: `NewOnHost` reads the record under the host's key.
+    pub(crate) fn new_on_host_of(
+        &self,
+        on: &NewOn,
+        kept: Option<&KeptListing>,
+        kind: NewTerminalKind,
+    ) -> NewOnHost {
+        let key = on.key();
+        let facts = self.kept_facts(&key);
+        let record = kept.map(|kept| &kept.record).or(facts.record);
+        let link = kept.map(|kept| &kept.link).or(facts.link);
+        let live = link.is_some_and(|link| link.state == KeptLinkState::Live);
+        new_on_host_found(on.plain_label(), kind, record, live)
+    }
+
     /// The + of a row that something runs on (`NewOnHost.tsx`): one more terminal there, of
     /// the kind new terminals are set to be. Only where they are set to be asked for does
     /// it ask, and only where a server can take a session; `open` is what it does else.
@@ -1831,7 +1848,7 @@ impl SessionSidebar {
         let kind = SettingsPrefs::global(cx)
             .map(|prefs| prefs.read(cx).prefs().new_terminals)
             .unwrap_or_default();
-        let (label, servers) = match new_on_host(on.plain_label(), kind, kept) {
+        let (label, servers) = match self.new_on_host_of(&on, kept, kind) {
             NewOnHost::Open { label } => (label, None),
             NewOnHost::Ask { label, servers } => (label, Some(servers)),
         };

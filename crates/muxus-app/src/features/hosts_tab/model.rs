@@ -11,7 +11,7 @@ use muxus_core::environments::SessionServer;
 use muxus_store::prefs::state::{HostsTabView, NewTerminalKind};
 
 use crate::features::tmux::names::server_name;
-use crate::features::tmux::records::{session_servers_of, startable_servers_of};
+use crate::features::tmux::records::{TmuxHostRecord, session_servers_of, startable_servers_of};
 use crate::hosts::managed::{ManagedHost, best_managed_host_match};
 use crate::hosts::navigation::{CardBounds, neighbour_key, range_of};
 use crate::hosts::sections::{HostSection, SectionKind};
@@ -641,6 +641,18 @@ pub fn new_on_host(
 ) -> NewOnHost {
     let record = kept.map(|kept| &kept.record);
     let live = kept.is_some_and(|kept| kept.link.state == KeptLinkState::Live);
+    new_on_host_found(plain_label, kind, record, live)
+}
+
+/// The same from what was found on the host, listed or not, and whether it is read as it is
+/// now. A host that keeps nothing yet is listed nowhere, and its + still offers a first
+/// session of what was found on it (`NewOnHost` reads the record under the host's key).
+pub fn new_on_host_found(
+    plain_label: &str,
+    kind: NewTerminalKind,
+    record: Option<&TmuxHostRecord>,
+    live: bool,
+) -> NewOnHost {
     let startable = startable_servers_of(record, live);
     match plus_outcome(kind, &session_servers_of(record), &startable) {
         PlusOutcome::Ask if record.is_some() => {
@@ -1465,6 +1477,16 @@ mod tests {
         assert_eq!(
             new_on_host("New session", NewTerminalKind::Ask, Some(&stopped)),
             open("New session")
+        );
+        // A host that keeps nothing yet is listed nowhere: what was found on it is offered.
+        let mut found = rex.record.clone();
+        found.sessions.clear();
+        assert_eq!(
+            new_on_host_found("New terminal", NewTerminalKind::Ask, Some(&found), true),
+            NewOnHost::Ask {
+                label: "New terminal or Rex session".into(),
+                servers: vec![SessionServer::Rex],
+            }
         );
         let mut both = rex.clone();
         both.record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);

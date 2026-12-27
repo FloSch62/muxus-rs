@@ -8073,6 +8073,7 @@ mod rex {
         cx: &mut TestAppContext,
     ) {
         use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::hosts_tab::model::NewOnHost;
         use muxus_app::features::rex::hosts::{Found, KeptFound};
         use muxus_core::rex::SessionServer;
         use muxus_core::tmux::TmuxEnvironment;
@@ -8145,6 +8146,22 @@ mod rex {
             })
             .unwrap();
         assert_eq!(plain, None);
+        // This computer keeps nothing yet and is listed nowhere: the + of its row still
+        // offers a first session of what was found on it.
+        let plus = window
+            .update(cx, |shell, _, cx| {
+                let sidebar = shell.sidebar.read(cx);
+                assert!(sidebar.feed.listings.is_empty());
+                sidebar.new_on_host_of(&NewOn::Local, None, NewTerminalKind::Ask)
+            })
+            .unwrap();
+        assert_eq!(
+            plus,
+            NewOnHost::Ask {
+                label: "New terminal or tmux session".into(),
+                servers: vec![SessionServer::Tmux],
+            }
+        );
         assert!(matches!(
             &rows[2].1,
             SidebarAction::KeptSessions { key, ask: KeptAsk::NewSession(SessionServer::Tmux) }
