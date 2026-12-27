@@ -69,6 +69,9 @@ impl EventListener for Listener {
     }
 }
 
+/// Bytes of one cell of a row, as the engine keeps rows that are not packed.
+pub(crate) const CELL_BYTES: usize = std::mem::size_of::<Square>();
+
 /// Where the cursor is and whether it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CoreCursor {
