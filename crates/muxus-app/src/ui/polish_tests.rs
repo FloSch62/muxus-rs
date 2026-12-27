@@ -1130,3 +1130,74 @@ fn the_menus_with_lists_off_their_rows_fade_in() {
     assert_eq!(nested_menu_fade(&ShellMenu::Workspaces { position }), None);
     assert_eq!(nested_menu_fade(&ShellMenu::StatusBar { position }), None);
 }
+
+/// Scene `grouped-panes`: the File browser beside web-01's terminal shows the host's home as
+/// the reference picture does (`docs/assets/screenshots/grouped-panes.png`). A scene dials
+/// nothing, and its pane said "Connecting…" for ever; now the scene brings the folder along,
+/// and the browser shows it in its own order without asking a host for it.
+#[gpui::test]
+fn the_file_browser_of_the_scene_shows_the_folder_the_scene_brings(cx: &mut TestAppContext) {
+    use muxus_app::state::pane_actions::{self, ToolSource};
+    use muxus_app::state::tabs::TabStatus;
+    use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["web-01"], cx);
+    let files = window
+        .update(cx, |shell, _, cx| {
+            let profile = shell.tabs.tabs[0]
+                .profile
+                .clone()
+                .expect("the host's profile");
+            let beside = ToolSource {
+                source: ids[0].clone(),
+                direction: Some(PaneDirection::Right),
+            };
+            let files = pane_actions::open_tool(
+                &mut shell.tabs,
+                &profile,
+                PaneTool::Files,
+                "web-01",
+                None,
+                Some(&beside),
+                None,
+            )
+            .expect("the files' pane");
+            crate::ui::panel_scenes::show_host_files(shell, cx);
+            files
+        })
+        .unwrap();
+    frames(&window, cx);
+    let (panel, status) = window
+        .update(cx, |shell, _, _| {
+            let tab = shell.tabs.tabs.iter().find(|tab| tab.id == files);
+            (shell.files_pane(&files), tab.map(|tab| tab.status))
+        })
+        .unwrap();
+    assert_eq!(status, Some(TabStatus::Connected));
+    let panel = panel.expect("the file browser of the pane");
+    let (path, names, fetching) = window
+        .update(cx, |_, _, cx| {
+            let panel = panel.read(cx);
+            (
+                panel.current_path(),
+                panel.entry_names(),
+                panel.is_fetching(),
+            )
+        })
+        .unwrap();
+    assert_eq!(path, "/home/deploy");
+    assert_eq!(
+        names,
+        [
+            "backups",
+            "bin",
+            "conf",
+            "logs",
+            "deploy.sh",
+            "docker-compose.yml",
+            "README.md"
+        ]
+    );
+    assert!(!fetching, "nothing is asked of a host that is not there");
+}

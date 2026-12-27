@@ -34,6 +34,7 @@ use muxus_app::state::ui::SidebarView;
 use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_core::api::{
     ConnectionInfo, ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType,
+    SftpEntry, SftpEntryType, SftpListResponse,
 };
 use muxus_core::environments::{
     ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment, HostEnvironment,
@@ -74,14 +75,18 @@ pub fn prefs(scene: &str, prefs: &mut Prefs) {
     }
 }
 
+/// A backend of the scene's own, in a folder of this run.
+fn sandbox_backend() -> Result<muxus_session::Backend, String> {
+    let root = std::env::temp_dir().join(format!("muxus-panels-{}", std::process::id()));
+    DemoSandbox::create(&root)
+        .map_err(|error| error.to_string())
+        .and_then(|sandbox| sandbox.backend())
+}
+
 /// Before the window's first frame: the sandbox the panels are made on, and what is known
 /// before a panel opens, so that nothing is asked of a host that is not there.
 pub fn set_up(shell: &mut AppShell, cx: &mut Context<AppShell>) {
-    let root = std::env::temp_dir().join(format!("muxus-panels-{}", std::process::id()));
-    let backend = DemoSandbox::create(&root)
-        .map_err(|error| error.to_string())
-        .and_then(|sandbox| sandbox.backend());
-    let backend = match backend {
+    let backend = match sandbox_backend() {
         Ok(backend) => backend,
         Err(message) => {
             eprintln!("the scene's sandbox did not start: {message}");
@@ -403,5 +408,85 @@ pub fn open_source_control(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         });
     }
     leave_the_terminal(cx);
+    shell.tabs_changed(cx);
+}
+
+/// The connection the File browser of `grouped-panes` shows its folder over: one of the
+/// scene's own, which nothing is asked of.
+const FILES_CONNECTION: &str = "scene-files";
+
+/// web-01's home as the demo hosts lay it out (`hack/demo-hosts.mjs` upstream), with the
+/// sizes and the time the reference picture shows.
+fn web_home() -> SftpListResponse {
+    use chrono::TimeZone;
+    let modified = chrono::Local
+        .with_ymd_and_hms(2026, 12, 22, 16, 6, 0)
+        .single()
+        .map(|at| at.timestamp_millis());
+    let entry = |name: &str, kind: SftpEntryType, size: Option<u64>, mode: u32| SftpEntry {
+        name: name.to_owned(),
+        kind,
+        size,
+        mtime_ms: modified,
+        mode: Some(mode),
+        owner: Some("deploy".into()),
+        group: Some("deploy".into()),
+        target: None,
+        download_ticket: None,
+    };
+    let folder = |name: &str| entry(name, SftpEntryType::Dir, None, 0o775);
+    SftpListResponse {
+        path: "/home/deploy".into(),
+        entries: vec![
+            folder("backups"),
+            folder("bin"),
+            folder("conf"),
+            folder("logs"),
+            entry("deploy.sh", SftpEntryType::File, Some(198), 0o775),
+            entry("docker-compose.yml", SftpEntryType::File, Some(292), 0o664),
+            entry("README.md", SftpEntryType::File, Some(188), 0o664),
+        ],
+    }
+}
+
+/// `grouped-panes`: the File browser beside web-01's terminal shows the host's home. A scene
+/// dials nothing, so the browser is given the folder it would have listed: the listing is
+/// there before the browser asks for it, and the pane is told a connection of the scene's.
+pub fn show_host_files(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    use muxus_app::features::sftp::services::{self, SftpServices};
+
+    let files = |tab: &&TerminalTab| tab.tool == Some(PaneTool::Files);
+    let Some(id) = shell.tabs.tabs.iter().find(files).map(|tab| tab.id.clone()) else {
+        return;
+    };
+    if !cx.has_global::<SftpServices>() {
+        let backend = match sandbox_backend() {
+            Ok(backend) => backend,
+            Err(message) => {
+                eprintln!("the scene's sandbox did not start: {message}");
+                return;
+            }
+        };
+        services::init(backend, std::rc::Rc::new(|_, _, _, _| {}), cx);
+    }
+    let home = web_home();
+    services::services(cx).listings.update(cx, |listings, _| {
+        let generation = listings.generation(FILES_CONNECTION);
+        // Under the path the browser opens with and under the one the host answers with.
+        for path in [".", home.path.as_str()] {
+            listings.store(FILES_CONNECTION, path, home.clone(), generation);
+        }
+    });
+    if let Some(tool) = shell.tabs.tabs.iter_mut().find(|tool| tool.id == id) {
+        tool.connect_on_mount = false;
+    }
+    shell.tabs.update(
+        &id,
+        TabPatch {
+            status: Some(TabStatus::Connected),
+            conn_id: Some(Some(FILES_CONNECTION.to_owned())),
+            ..Default::default()
+        },
+    );
     shell.tabs_changed(cx);
 }

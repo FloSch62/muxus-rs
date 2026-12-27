@@ -194,6 +194,8 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Do(add_pane_to_the_right),
                 Step::Wait(300),
                 Step::Do(pick_file_browser),
+                // The host's home, which a scene cannot list.
+                Step::Do(crate::ui::panel_scenes::show_host_files),
             ]
         }
         "tab-views" => {

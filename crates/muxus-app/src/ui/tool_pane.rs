@@ -214,6 +214,9 @@ impl AppShell {
             }
             self.sync_file_panes(in_view, window, cx);
             self.sync_stats_panes(in_view, &backend, cx);
+        } else if cx.has_global::<muxus_app::features::sftp::services::SftpServices>() {
+            // A scene that brought a folder to show (`panel_scenes::show_host_files`).
+            self.sync_file_panes(in_view, window, cx);
         }
         self.sync_ports_panes(cx);
         self.sync_workloads_panes(window, cx);
