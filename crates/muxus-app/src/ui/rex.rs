@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use muxus_app::features::environments::hub::{KeptLogins, ReleasedDial};
 use muxus_app::features::environments::model::{
@@ -20,7 +21,7 @@ use muxus_app::features::rex::RexPrefs;
 use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk};
 use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
 use muxus_app::features::rex::hosts::{
-    KeptFound, PlaceEdge, RexLink, RexLinkReason, RexLinkState, rex_record_host,
+    KeptFound, PlaceEdge, RexHosts, RexLink, RexLinkReason, RexLinkState, rex_record_host,
 };
 use muxus_app::features::rex::hub::{
     DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
@@ -28,15 +29,21 @@ use muxus_app::features::rex::hub::{
 use muxus_app::features::rex::open::{LinkForward, RexOpenQuestion};
 use muxus_app::features::rex::section::RexRequest;
 use muxus_app::features::rex::sessions::{KeptAction, KeptReading, RexHostAdded};
-use muxus_app::features::rex::tabs::connect_in_rex;
+use muxus_app::features::rex::tabs::{NewTerminals, connect_in_rex};
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
+use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
+use muxus_app::model::SessionProfile;
 use muxus_app::session::link::LinkInput;
+use muxus_app::state::session_actions::{
+    connect_managed_host_as, connect_target_as, open_local_terminal,
+};
 use muxus_app::state::tab_state::Edge;
 use muxus_core::rex::{KeptActionResponse, RexSession, RexTerminalInfo};
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{ApiResult, Backend};
+use muxus_store::prefs::state::NewTerminalKind;
 use muxus_ui::gpui_kit::{
     App, AppContext, Context, Entity, EntityId, Global, Subscription, Window,
 };
@@ -142,6 +149,31 @@ impl RexApi for WindowApi {
             let _ = wrote.try_send(());
             result
         })
+    }
+}
+
+/// How new terminals open in a window: as sessions of a server where the preference says so
+/// and that server was found on the host (`newTerminalsServer`).
+pub(crate) struct NewTerminalRule {
+    hosts: RexHosts,
+    wanted: NewTerminalKind,
+}
+
+impl NewTerminalRule {
+    fn rule(&self) -> NewTerminals<'_> {
+        NewTerminals::new(&self.hosts, self.wanted)
+    }
+
+    /// What a launcher opens for the profile of an ordinary tab, to a saved host of this id
+    /// or to an SSH destination.
+    pub(crate) fn profile(&self, profile: SessionProfile, saved: Option<&str>) -> SessionProfile {
+        match (saved, &profile) {
+            (Some(id), _) => self.rule().saved_host_profile(id, profile),
+            (None, SessionProfile::Ssh(ssh)) if ssh.environment.is_none() => {
+                self.rule().target_profile(&ssh.target)
+            }
+            _ => profile,
+        }
     }
 }
 
@@ -580,6 +612,85 @@ impl AppShell {
             }
         }
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // New terminals
+    // -----------------------------------------------------------------------
+
+    /// How a launch opens its terminal: as new terminals are set to be, or an ordinary one
+    /// whatever they are set to be (`plain` of `OpenOptions`).
+    pub(crate) fn new_terminals(&mut self, plain: bool, cx: &mut Context<Self>) -> NewTerminalRule {
+        let hosts = self
+            .rex_hub(cx)
+            .map(|hub| hub.read(cx).hosts().clone())
+            .unwrap_or_default();
+        NewTerminalRule {
+            hosts,
+            wanted: if plain {
+                NewTerminalKind::Normal
+            } else {
+                self.prefs.new_terminals
+            },
+        }
+    }
+
+    /// `connectTarget`: a tab to an ssh_config alias or to a destination that was typed.
+    pub(crate) fn connect_to_target(
+        &mut self,
+        target: &str,
+        title: &str,
+        replace: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let new = self.new_terminals(false, cx);
+        connect_target_as(
+            &mut self.tabs,
+            &mut self.launch_guard,
+            target,
+            title,
+            replace,
+            Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
+        )
+    }
+
+    /// `connectManagedHost` for a host that opens in a tab.
+    pub(crate) fn connect_managed(
+        &mut self,
+        host: &ManagedHost,
+        replace: Option<&str>,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let new = self.new_terminals(plain, cx);
+        connect_managed_host_as(
+            &mut self.tabs,
+            &mut self.launch_guard,
+            host,
+            replace,
+            Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
+        )
+    }
+
+    /// A new terminal on this computer where it is a session of a server here, in the shell
+    /// the server starts; nothing where it is the ordinary shell (`openLocalTerminal`).
+    pub(crate) fn open_kept_local(
+        &mut self,
+        replace: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let new = self.new_terminals(false, cx);
+        let profile = new.rule().local_profile()?;
+        Some(open_local_terminal(
+            &mut self.tabs,
+            &mut self.launch_guard,
+            profile,
+            "Local",
+            replace,
+            Instant::now(),
+        ))
     }
 
     // -----------------------------------------------------------------------

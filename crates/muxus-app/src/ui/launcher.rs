@@ -13,7 +13,6 @@ use muxus_app::features::launcher::{
     HostPickerEvent, LauncherContext, LauncherEvent, open_host_picker, open_quick_launcher,
 };
 use muxus_app::model::SessionProfile;
-use muxus_app::state::session_actions::connect_target;
 use muxus_core::api::TunnelRecord;
 use muxus_ui::gpui_kit::{Context, Pixels, Point, Window};
 use muxus_ui::theme::Status;
@@ -82,14 +81,7 @@ impl AppShell {
                 self.connect_host(&host, None, cx);
             }
             LauncherEvent::ConnectTarget(target) => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    &target,
-                    &target,
-                    None,
-                    now,
-                );
+                self.connect_to_target(&target, &target, None, cx);
             }
             LauncherEvent::OpenLocalShell(profile) => {
                 open_local_shell_profile(
@@ -250,6 +242,12 @@ impl AppShell {
 
     /// `openLocalTerminal`: the default local shell (in place of a blank tab).
     pub fn open_local(&mut self, replace: Option<&str>, cx: &mut Context<Self>) {
+        // Where new terminals are Rex or tmux sessions and that server is here, it is one
+        // of those.
+        if self.open_kept_local(replace, cx).is_some() {
+            self.tabs_changed(cx);
+            return;
+        }
         open_default_local_terminal(
             &mut self.tabs,
             &mut self.launch_guard,

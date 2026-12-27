@@ -26,8 +26,7 @@ use muxus_app::hosts::managed::{alphabetize_managed_hosts, managed_host_ref};
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
-    connect_managed_host, connect_target, open_hosts_question, open_managed_hosts,
-    session_set_entry,
+    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry,
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
@@ -125,17 +124,9 @@ impl AppShell {
                 HostEditorEvent::Saved { connect } => {
                     this.load_catalog(cx);
                     this.close_overlay("host-editor", window, cx);
-                    let now = Instant::now();
                     match connect {
                         Some(ConnectTarget::Alias(alias)) => {
-                            connect_target(
-                                &mut this.tabs,
-                                &mut this.launch_guard,
-                                alias,
-                                alias,
-                                None,
-                                now,
-                            );
+                            this.connect_to_target(alias, alias, None, cx);
                         }
                         Some(ConnectTarget::SavedHost(profile)) => {
                             this.connect_host(&ManagedHost::profile((**profile).clone()), None, cx);
@@ -621,10 +612,8 @@ impl AppShell {
             }
             SidebarAction::OpenSftp(host) => self.open_host_sftp(&host, cx),
             SidebarAction::OpenHosts(hosts) => self.open_hosts(hosts, window, cx),
-            // Connecting does not start a session tmux keeps yet, so the ordinary session
-            // the row asks for is what connecting gives.
             SidebarAction::ConnectPlain(host) => {
-                self.connect_host(&host, None, cx);
+                self.connect_host_plain(&host, cx);
             }
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),

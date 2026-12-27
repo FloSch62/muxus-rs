@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::time::Instant;
 
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt};
 use muxus_app::features::web_hosts::{
@@ -13,7 +12,6 @@ use muxus_app::features::web_hosts::{
 };
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::saved::saved_host_display_name;
-use muxus_app::state::session_actions::connect_managed_host;
 use muxus_core::api::SavedHostProfile;
 use muxus_core::protocol::SshGateway;
 use muxus_session::Backend;
@@ -99,13 +97,19 @@ impl AppShell {
             self.open_web_host((**entry).clone(), cx);
             return String::new();
         }
-        connect_managed_host(
-            &mut self.tabs,
-            &mut self.launch_guard,
-            host,
-            replace,
-            Instant::now(),
-        )
+        self.connect_managed(host, replace, false, cx)
+    }
+
+    /// `connectManagedHost(host, undefined, { plain: true })`: an ordinary session, also
+    /// where new terminals are sessions a server keeps.
+    pub fn connect_host_plain(&mut self, host: &ManagedHost, cx: &mut Context<Self>) -> String {
+        if let ManagedHost::Profile(entry) = host
+            && web_page(entry).is_some()
+        {
+            self.open_web_host((**entry).clone(), cx);
+            return String::new();
+        }
+        self.connect_managed(host, None, true, cx)
     }
 
     /// Open the web pages among `hosts` (`launchManagedHostGroup`): pages open in their own

@@ -12,7 +12,7 @@ use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::live_counts::{LiveStatus, live_host_counts};
 use muxus_app::sidebar_width::clamp_sidebar_width;
-use muxus_app::state::session_actions::{LaunchGuard, connect_target};
+use muxus_app::state::session_actions::LaunchGuard;
 use muxus_app::state::tabs::{TabStatus, TabsState};
 use muxus_ui::gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -461,14 +461,7 @@ impl AppShell {
                 );
             }
             SidebarEvent::QuickConnect(target) => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    target,
-                    target,
-                    None,
-                    now,
-                );
+                self.connect_to_target(target, target, None, cx);
             }
             SidebarEvent::AddHost { prefill } => self.add_host(prefill.clone(), window, cx),
             SidebarEvent::Copied(text) => {
