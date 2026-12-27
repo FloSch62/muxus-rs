@@ -46,8 +46,8 @@ use super::columns::{
 use super::keep::{KeptHosts, KeptHostsEvent, keepable};
 use super::layout::{TableTracks, Track, scrolled_into_view, table_tracks};
 use super::model::{
-    LATENCY_CRITICAL_MS, LATENCY_WARNING_MS, MonitorCell, is_monitor_interval, monitor_cell,
-    monitor_interval_label, sort_monitor_rows,
+    LATENCY_CRITICAL_MS, LATENCY_WARNING_MS, MonitorCell, MonitorColumnText, is_monitor_interval,
+    monitor_cell, monitor_interval_label, sort_monitor_rows,
 };
 use super::rows::{
     MonitorRow, NoteAction, NoteTone, RowNote, build_monitor_rows, forced_connections,

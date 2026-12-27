@@ -15,9 +15,19 @@ use muxus_session::stats::view::{
 
 use super::columns::{MonitorColumn, MonitorSort, MonitorSortKey};
 
-impl MonitorColumn {
+/// What a column is called and what it says of itself. The column is the store's type
+/// (the preferences name it), so its words are given to it here.
+pub trait MonitorColumnText {
     /// `MONITOR_COLUMN_LABELS`.
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str;
+    /// What the column shows, for the column menu (`MONITOR_COLUMN_HINTS`).
+    fn hint(self) -> &'static str;
+    /// Numbers line up on the right; text reads from the left (`MONITOR_TEXT_COLUMNS`).
+    fn is_text(self) -> bool;
+}
+
+impl MonitorColumnText for MonitorColumn {
+    fn label(self) -> &'static str {
         match self {
             Self::Latency => "Latency",
             Self::Cpu => "CPU",
@@ -35,8 +45,7 @@ impl MonitorColumn {
         }
     }
 
-    /// What the column shows, for the column menu (`MONITOR_COLUMN_HINTS`).
-    pub fn hint(self) -> &'static str {
+    fn hint(self) -> &'static str {
         match self {
             Self::Latency => "How long the host takes to start answering",
             Self::Cpu => "Busy share of all cores",
@@ -54,8 +63,7 @@ impl MonitorColumn {
         }
     }
 
-    /// Numbers line up on the right; text reads from the left (`MONITOR_TEXT_COLUMNS`).
-    pub fn is_text(self) -> bool {
+    fn is_text(self) -> bool {
         matches!(self, Self::Os | Self::Kernel | Self::Users)
     }
 }

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use muxus_core::api::{HostStatsResponse, HostStatsSample};
+use muxus_core::local_files::LOCAL_FILES_CONNECTION;
 use muxus_session::stats::view::{
     HostStatsView, TimedSample, describe_users, format_bytes, format_percent, format_rate,
     format_uptime, host_stats_view, js_to_fixed, memory_used, timed_sample,
@@ -36,9 +37,6 @@ pub const RETRY: Duration = Duration::from_secs(15);
 /// Rates over a longer gap (a hidden window, a tab shown again) are not current.
 pub const MAX_RATE_GAP_SECONDS: f64 = 30.;
 
-/// The connection id that stands for this computer (`LOCAL_FILES_CONNECTION`).
-const LOCAL_CONNECTION: &str = "local";
-
 /// Where a pane's statistics come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostStatsSource {
@@ -49,7 +47,7 @@ pub enum HostStatsSource {
 impl HostStatsSource {
     /// The source of a pane on the connection `conn_id`.
     pub fn of_connection(conn_id: &str) -> Self {
-        if conn_id == LOCAL_CONNECTION {
+        if conn_id == LOCAL_FILES_CONNECTION {
             Self::Local
         } else {
             Self::Ssh(conn_id.to_string())
