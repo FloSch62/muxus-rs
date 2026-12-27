@@ -1,15 +1,20 @@
 //! The emulator's state after a corpus of short streams, written out to compare two versions of
-//! the engine with each other and with xterm.js (`hack/term-oracle.mjs`):
+//! the engine (rio-vt: a new release against the pinned one) with each other and with xterm.js
+//! (`hack/term-oracle.mjs`):
 //!
 //! ```text
 //! MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
 //! node hack/term-oracle.mjs /tmp/states
 //! ```
 //!
+//! `MUXUS_TERM_RESIZES=500` adds that many made-up resize cases to the corpus (see
+//! `random_resizes`), for a new engine release or a change to the resize.
+//!
 //! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
 //! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
 //! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
-//! is the text grid alone and `engine.txt.corpus` the streams, both for the oracle.
+//! is the text grid alone, `engine.txt.replies` what the terminal answered in each step and
+//! `engine.txt.corpus` the streams, all three for the oracle.
 
 #[path = "../../examples/throughput/streams.rs"]
 mod streams;
@@ -20,8 +25,8 @@ use std::hash::{Hash, Hasher};
 use base64::Engine as _;
 use muxus_term::buffer::TextBuffer;
 use muxus_term::palette::terminal_scheme;
-use muxus_term::style::CellStyle;
-use muxus_term::terminal::{Emulator, EmulatorConfig, EmulatorEvent};
+use muxus_term::style::{CellStyle, StyledCell};
+use muxus_term::terminal::{ChangedRows, Emulator, EmulatorConfig, EmulatorEvent};
 
 fn emulator(cols: u16, rows: u16, scrollback: usize) -> Emulator {
     let mut term = Emulator::new(
@@ -137,7 +142,7 @@ fn dump(term: &Emulator, out: &mut String, full: bool) {
             )
         })
         .collect();
-    images.sort();
+    images.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     if !images.is_empty() {
         let _ = writeln!(out, "  images {images:?}");
     }
@@ -530,6 +535,20 @@ fn corpus() -> Vec<Case> {
                 w("\x1b[3;5H\x1b[6n\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[6n\x1b[?6n\x1b[?6l\x1b[r"),
                 w("\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP+q544e\x1b\\\x1bP$qs\x1b\\"),
                 w("\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07\x1b]52;c;?\x07\x1b[#R"),
+            ],
+        ),
+        // Without mode 12 (the cursor's blinking), which xterm.js answers from an option.
+        case(
+            "decrqm",
+            30,
+            6,
+            vec![
+                w(
+                    "\x1b[?1$p\x1b[?3$p\x1b[?6$p\x1b[?7$p\x1b[?8$p\x1b[?9$p\x1b[?25$p\x1b[?47$p\x1b[?66$p\x1b[?67$p\x1b[?69$p\x1b[?1000$p\x1b[?1002$p\x1b[?1003$p\x1b[?1004$p\x1b[?1005$p\x1b[?1006$p\x1b[?1007$p\x1b[?1015$p\x1b[?1016$p\x1b[?1042$p\x1b[?1047$p\x1b[?1048$p\x1b[?1049$p\x1b[?2004$p\x1b[?2026$p\x1b[?2027$p\x1b[?9001$p\x1b[?70000$p\x1b[2$p\x1b[4$p\x1b[12$p\x1b[20$p\x1b[99$p",
+                ),
+                w(
+                    "\x1b[?1;6;66;2004h\x1b[?7;25l\x1b[4h\x1b[?1003h\x1b[?1016h\x1b[?1049h\x1b[?1$p\x1b[?6$p\x1b[?7$p\x1b[?9$p\x1b[?25$p\x1b[?47$p\x1b[?66$p\x1b[?1000$p\x1b[?1003$p\x1b[?1006$p\x1b[?1016$p\x1b[?1047$p\x1b[?1049$p\x1b[?2004$p\x1b[4$p",
+                ),
             ],
         ),
         case(
@@ -957,7 +976,189 @@ fn corpus() -> Vec<Case> {
             4,
             vec![Step::Write(b"a\xc2\x9b31mb\xc2\x85c".to_vec())],
         ),
+        // What the emulator does on top of the engine, held against xterm.js itself.
+        case(
+            "decsc-scroll",
+            10,
+            3,
+            vec![
+                w("a\r\nb\r\nc\x1b7\r\nd\r\ne\x1b8X"),
+                w("\r\n\r\n\r\nf\x1b8Y"),
+            ],
+        ),
+        case(
+            "decsc-scroll-full",
+            10,
+            3,
+            vec![w(&"l\r\n".repeat(60)), w("m\x1b7\r\n\r\nz\x1b8X")],
+        ),
+        case(
+            "dl-su-first-row",
+            20,
+            5,
+            vec![
+                w("line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4"),
+                w("\x1b[1;4H\x1b[MX"),
+                w("\x1b[1;3r\x1b[S\x1b[r"),
+                w("\x1b[5;1H\n"),
+            ],
+        ),
+        case(
+            "alt-47-mixed-1049",
+            20,
+            4,
+            vec![
+                w("ab\x1b7cd\x1b[?47hxyz\x1b[?1049lX"),
+                w("\r\nq\x1b[?1049hinside\x1b[?47lY"),
+                w("\x1b[31m\x1b[?1047hr\x1b[32m\x1b[?1047lg"),
+            ],
+        ),
+        case(
+            "pending-wrap-cht-ed1",
+            10,
+            4,
+            vec![w("0123456789\x1b[IX"), w("\x1b[2;10Hy\x1b[1Jz")],
+        ),
+        case(
+            "resize-rewrap-below-wider",
+            10,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\nline 2\r\nline 3\r\n"),
+                w("The quick brown fox jumps over the lazy dog and keeps running"),
+                w("\x1b[2;3H"),
+                r(20, 6),
+                w("#"),
+                r(25, 6),
+            ],
+        ),
+        case(
+            "resize-blank-below",
+            20,
+            8,
+            vec![
+                w("old 0\r\nold 1\r\nold 2\r\n\x1b[2J\x1b[H"),
+                w("The quick brown fox jumps over the lazy dog\r\n$ "),
+                r(10, 8),
+                w("#"),
+                r(30, 8),
+                w("#"),
+            ],
+        ),
+        case(
+            "resize-rewrap-below-no-scrollback",
+            20,
+            10,
+            vec![
+                w("ab\r\nThe quick brown fox jumps over the lazy dog and keeps running"),
+                w("\x1b[1;3H"),
+                r(10, 10),
+                w("#"),
+                r(40, 10),
+                w("#"),
+            ],
+        ),
+        // The cursor's line is left out of a rewrap only while no line below it takes more
+        // rows: xterm.js finds the line by a count those rows move.
+        case(
+            "resize-cursor-line-with-longer-below",
+            20,
+            6,
+            vec![
+                w("old 0\r\nold 1\r\nold 2\r\nold 3\r\nold 4\r\nold 5\r\n"),
+                w("The quick brown fox jumps over\r\nthe lazy dog and runs far away\r\n$ "),
+                w("\x1b[3;5H"),
+                r(12, 6),
+                w("#"),
+                r(20, 6),
+                w("#"),
+            ],
+        ),
+        // ED 2 scrolls the rows down to the last one with text, no further.
+        case(
+            "ed2-scrolls-the-text-only",
+            20,
+            6,
+            vec![
+                w("one\r\ntwo\r\n\x1b[5;3H\x1b[2J"),
+                w("c"),
+                w("\x1b[2J\x1b[2J"),
+                w("d"),
+            ],
+        ),
+        // Rows cut from the bottom take the end of a wrapped line with them.
+        case(
+            "resize-shorter-cuts-a-wrapped-line",
+            20,
+            6,
+            vec![
+                w("The quick brown fox jumps over the lazy dog and runs\x1b[1;4H"),
+                r(20, 2),
+                w("#"),
+                r(12, 4),
+                w("#"),
+            ],
+        ),
     ]
+}
+
+/// Resize cases made up by a fixed sequence of numbers, the same on every run: lines of every
+/// length, now and then a cleared screen, a cursor moved off the last line or a saved cursor,
+/// then a few changes of size with a mark written after each. `MUXUS_TERM_RESIZES` says how many
+/// to add to the corpus.
+fn random_resizes(count: usize) -> Vec<Case> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    (0..count)
+        .map(|index| {
+            let cols = 8 + below(30) as u16;
+            let rows = 3 + below(10) as u16;
+            let mut text = String::new();
+            for line in 0..below(16) as usize {
+                let len = below(u64::from(cols) * 3) as usize;
+                text.extend((0..len).map(|i| char::from(b'a' + ((line + i) % 26) as u8)));
+                text.push_str("\r\n");
+            }
+            if below(4) == 0 {
+                text.push_str("\x1b[2J\x1b[H");
+            }
+            text.push_str("$ ");
+            let mut steps = vec![w(&text)];
+            if below(3) == 0 {
+                let (row, col) = (1 + below(u64::from(rows)), 1 + below(u64::from(cols)));
+                steps.push(w(&format!("\x1b[{row};{col}H")));
+            }
+            if below(3) == 0 {
+                steps.push(w("\x1b7"));
+                if below(2) == 0 {
+                    steps.push(w("\r\nmore\r\n"));
+                }
+            }
+            for mark in 0..2 + below(3) {
+                steps.push(r(4 + below(40) as u16, 2 + below(12) as u16));
+                steps.push(w(&mark.to_string()));
+                if below(4) == 0 {
+                    steps.push(w("\x1b8!"));
+                }
+            }
+            let name = Box::leak(format!("random-resize-{index}").into_boxed_str());
+            case(name, cols, rows, steps)
+        })
+        .collect()
+}
+
+/// The corpus, and the random cases asked for.
+fn cases() -> Vec<Case> {
+    let mut cases = corpus();
+    if let Ok(count) = std::env::var("MUXUS_TERM_RESIZES") {
+        cases.extend(random_resizes(count.parse().expect("a number of cases")));
+    }
+    cases
 }
 
 /// The grid alone, in a form xterm.js can be dumped in too.
@@ -986,14 +1187,27 @@ fn grid(term: &Emulator, out: &mut String) {
     }
 }
 
-fn run_grid(case: &Case, out: &mut String) {
+/// The grid after every step, and what the terminal answered in it (as hex).
+fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
     let mut term = emulator(case.cols, case.rows, 50);
     for (index, step) in case.steps.iter().enumerate() {
         match step {
             Step::Write(bytes) => term.write(bytes),
             Step::Resize(cols, rows) => term.resize(*cols, *rows),
         }
-        let _ = term.take_events();
+        let answered: String = term
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                EmulatorEvent::Reply(bytes) => Some(bytes),
+                _ => None,
+            })
+            .flatten()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !answered.is_empty() {
+            let _ = writeln!(replies, "{}\t{index}\t{answered}", case.name);
+        }
         let _ = writeln!(out, " step {index}");
         grid(&term, out);
     }
@@ -1023,12 +1237,165 @@ fn run(case: &Case, split: bool, out: &mut String, full: bool) {
     }
 }
 
+/// What a frame that keeps the rows it built holds: the rows of the screen, built again only
+/// where the emulator says they changed.
+struct Kept {
+    rows: Vec<Vec<StyledCell>>,
+    rebuilt: usize,
+    frames: usize,
+}
+
+impl Kept {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            rebuilt: 0,
+            frames: 0,
+        }
+    }
+
+    /// Build what changed, then hold the kept rows against the emulator's.
+    fn follow(&mut self, term: &mut Emulator, what: &str) {
+        let first = term.scrollback_len();
+        let read = |term: &Emulator, row: usize| term.styled_line(first + row).unwrap_or_default();
+        match term.take_changed_rows() {
+            ChangedRows::All => {
+                self.rows = (0..term.rows()).map(|row| read(term, row)).collect();
+                self.rebuilt += term.rows();
+            }
+            ChangedRows::Rows(rows) => {
+                self.rebuilt += rows.len();
+                for row in rows {
+                    self.rows[row] = read(term, row);
+                }
+            }
+        }
+        self.frames += 1;
+        for (row, kept) in self.rows.iter().enumerate() {
+            assert!(
+                *kept == read(term, row),
+                "{what}: row {row} changed and was not named"
+            );
+        }
+    }
+}
+
+/// A made-up stream of what full-screen programs and shells send, one sequence a piece.
+fn random_pieces(count: usize, cols: u64, rows: u64) -> Vec<String> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    (0..count)
+        .map(|_| {
+            let n = next(4) + 1;
+            match next(40) {
+                0..=9 => format!("\x1b[{};{}H", next(rows) + 1, next(cols) + 1),
+                10..=17 => "word ".repeat(n as usize),
+                18 => "\u{4e16}\u{754c}e\u{301}".to_string(),
+                19 => format!("\x1b[3{}m", next(8)),
+                20 => format!("\x1b[4{};1;4m", next(8)),
+                21 => "\x1b[0m".to_string(),
+                22 => format!("\x1b[{}K", next(3)),
+                23 => format!("\x1b[{}J", next(3)),
+                24 => format!("\x1b[{n}L"),
+                25 => format!("\x1b[{n}M"),
+                26 => format!("\x1b[{n}@"),
+                27 => format!("\x1b[{n}P"),
+                28 => format!("\x1b[{n}X"),
+                29 => format!("\x1b[{n}S"),
+                30 => format!("\x1b[{n}T"),
+                31 => format!(
+                    "\x1b[{};{}r",
+                    next(rows / 2) + 1,
+                    rows / 2 + next(rows / 2) + 1
+                ),
+                32 => "\r\n".repeat(n as usize),
+                33 => "\x1b7".to_string(),
+                34 => "\x1b8".to_string(),
+                35 => ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l"][next(4) as usize]
+                    .to_string(),
+                36 => "\x1bM".to_string(),
+                37 => format!("\t\x1b[{n}b"),
+                38 => "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\".to_string(),
+                _ => [
+                    "\x1b[?25l",
+                    "\x1b[?25h",
+                    "\x1b[?5h",
+                    "\x1b[?5l",
+                    "\x1b[4h",
+                    "\x1b[4l",
+                ][next(6) as usize]
+                    .to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The emulator names the rows of the screen a write changed, so that the view builds those
+/// again and keeps the others. A row that changed without being named would stay on the
+/// glass as it was: every corpus case, a made-up stream and the benchmark's streams are
+/// followed piece by piece, and the kept rows held against the emulator's after each.
+#[test]
+fn the_rows_named_as_changed_are_all_that_changed() {
+    let mut kept_rows = 0;
+    for case in cases() {
+        let mut term = emulator(case.cols, case.rows, 50);
+        let mut kept = Kept::new();
+        kept.follow(&mut term, case.name);
+        for step in &case.steps {
+            match step {
+                Step::Write(bytes) => {
+                    for piece in bytes.chunks(5) {
+                        term.write(piece);
+                        kept.follow(&mut term, case.name);
+                    }
+                }
+                Step::Resize(cols, rows) => {
+                    term.resize(*cols, *rows);
+                    kept.follow(&mut term, case.name);
+                }
+            }
+        }
+        kept_rows += kept.frames * usize::from(case.rows)
+            - kept.rebuilt.min(kept.frames * usize::from(case.rows));
+    }
+    let mut term = emulator(60, 16, 50);
+    let mut kept = Kept::new();
+    for piece in random_pieces(20_000, 60, 16) {
+        term.write(piece.as_bytes());
+        kept.follow(&mut term, "made-up stream");
+    }
+    kept_rows += kept.frames * 16 - kept.rebuilt;
+    for (name, data) in [
+        ("seq", streams::seq()),
+        ("ansi-log", streams::ansi_log()),
+        ("ls", streams::ls_la()),
+        ("htop", streams::htop(200, 50)),
+        ("vim", streams::vim(200, 50)),
+    ] {
+        let mut term = emulator(200, 50, 1000);
+        let mut kept = Kept::new();
+        for piece in data[..data.len() / 40].chunks(997) {
+            term.write(piece);
+            let _ = term.take_events();
+            kept.follow(&mut term, name);
+        }
+        kept_rows += kept.frames * 50 - kept.rebuilt;
+    }
+    // The engine names rows: most of them were kept.
+    assert!(kept_rows > 100_000, "{kept_rows} rows were kept");
+}
+
 #[test]
 #[ignore = "writes the states to the file MUXUS_TERM_STATES names; see the module comment"]
 fn write_the_states() {
     let path = std::env::var("MUXUS_TERM_STATES").expect("MUXUS_TERM_STATES names the file");
     let mut out = String::new();
-    for case in corpus() {
+    for case in cases() {
         let _ = writeln!(out, "== {} ({}x{})", case.name, case.cols, case.rows);
         run(&case, false, &mut out, true);
         let mut whole = String::new();
@@ -1067,10 +1434,11 @@ fn write_the_states() {
     }
     std::fs::write(&path, out).unwrap();
     let mut grids = String::new();
+    let mut replies = String::new();
     let mut list = String::new();
-    for case in corpus() {
+    for case in cases() {
         let _ = writeln!(grids, "== {}", case.name);
-        run_grid(&case, &mut grids);
+        run_grid(&case, &mut grids, &mut replies);
         let steps: Vec<String> = case
             .steps
             .iter()
@@ -1094,5 +1462,6 @@ fn write_the_states() {
         );
     }
     std::fs::write(format!("{path}.grid"), grids).unwrap();
+    std::fs::write(format!("{path}.replies"), replies).unwrap();
     std::fs::write(format!("{path}.corpus"), list).unwrap();
 }

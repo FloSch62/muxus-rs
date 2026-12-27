@@ -1,20 +1,13 @@
 //! A streaming pre-parser in front of the emulator. It finds the few sequences Muxus handles itself
 //! — OSC 4, 5, 7, 10, 11, 12, 52, 104, 105, 110, 111, 112, 133, 633 and 7501, the mouse modes,
 //! erase-in-display, resets and the color stack (XTPUSHCOLORS, XTPOPCOLORS, XTREPORTCOLORS) — and
-//! rewrites the two SGR colors the emulator cannot tell apart from the default colors (ANSI white
-//! foreground and ANSI black background). Everything else passes through unchanged, split at the
-//! points where a handled sequence sits so the terminal state is right when it is handled.
+//! those the engine (rio-vt) does differently from xterm.js or answers as Rio: the saved cursor,
+//! ED 0 and 1, CBT, SU and DL, SGR 21, 53 and 55, the questions about the terminal's identity
+//! and settings, and the end of a string that can carry an image. Everything else passes
+//! through unchanged, split at the points where a handled sequence sits so the terminal state
+//! is right when it is handled.
 //!
 //! Sequences may be split across reads; the filter keeps the partial sequence until it completes.
-
-/// Truecolor stand-ins for SGR 37 and SGR 40 (and their 256-color spellings). The emulator stores
-/// the default colors as ANSI white and black; these keep explicitly chosen white and black apart
-/// so they follow the palette instead of the theme's default colors.
-pub const ANSI_WHITE_FG_SENTINEL: (u8, u8, u8) = (1, 2, 7);
-pub const ANSI_BLACK_BG_SENTINEL: (u8, u8, u8) = (1, 2, 0);
-/// The emulator's default foreground: written cells carry it, blank cells carry ANSI white, which
-/// is how blank cells and written spaces are told apart (xterm's "has content").
-pub const DEFAULT_FG_SENTINEL: (u8, u8, u8) = (1, 2, 3);
 
 /// One piece of filtered output, in stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +35,58 @@ pub enum Segment {
     PopColors(Vec<u16>),
     /// XTREPORTCOLORS (`CSI # R`), never passed on.
     ReportColors,
+    /// DECSC (`ESC 7`) or SCOSC (`CSI s`) was passed on: the cursor is saved.
+    CursorSaved,
+    /// DECRC (`ESC 8`) or SCORC (`CSI u`) was passed on: the cursor is back where it was saved.
+    CursorRestored,
+    /// ED 0 (`CSI J`, erase below) or ED 1 (erase above). Never passed on: the engine does both
+    /// differently from xterm.js in a corner each, so the emulator does them.
+    Erase { above: bool },
+    /// CBT (`CSI Ps Z`), never passed on: xterm.js leaves the cursor where it is while it waits
+    /// to wrap, which only the emulator knows.
+    BackTab(u16),
+    /// SU (`CSI Ps S`) or DL (`CSI Ps M`), never passed on: where the engine would keep the
+    /// lines that leave the top of the screen in the scrollback, the emulator drops them as
+    /// xterm.js does.
+    ScrollUp { count: u16, at_cursor: bool },
+    /// A question the emulator answers as xterm.js does in the Electron app, never passed on.
+    Query(Query),
+    /// A string that can carry an image was passed on and has ended. The engine has placed
+    /// the image and moved the cursor by then; the emulator sees to the rows the engine counts
+    /// short when a cell is not whole pixels.
+    Picture(Picture),
+    /// SGR 53 (`true`) or 55 inside a `CSI … m`, never passed on: the engine keeps no
+    /// overline, the emulator does. The codes before it in the same sequence were passed on
+    /// before this, those after it follow.
+    Overline(bool),
+}
+
+/// The strings of [`Segment::Picture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// A DCS string.
+    Sixel,
+    /// OSC 1337.
+    Iterm,
+    /// An APC string.
+    Kitty,
+}
+
+/// The questions of [`Segment::Query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Query {
+    /// DA1 (`CSI c`).
+    PrimaryAttributes,
+    /// DA2 (`CSI > c`).
+    SecondaryAttributes,
+    /// XTVERSION (`CSI > q`).
+    Version,
+    /// DECXCPR (`CSI ? 6 n`): where the cursor is.
+    CursorPosition,
+    /// DECRQM (`CSI ? Ps $ p`, or `CSI Ps $ p` for an ANSI mode): the state of a mode.
+    Mode { private: bool, mode: u32 },
+    /// DECRQSS (`DCS $ q Pt ST`): the setting `Pt` names.
+    Status(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +105,11 @@ enum State {
     /// DCS, APC, PM or SOS strings pass through untouched until ST.
     StringPass,
     StringEscape,
+    /// Saw `ESC P`: the next byte tells a question (`$`, `+`) from data for the engine.
+    DcsStart,
+    /// Buffering DECRQSS (`DCS $ q`) or XTGETTCAP (`DCS + q`).
+    DcsQuery,
+    DcsQueryEscape,
 }
 
 const HANDLED_OSC: [u32; 15] = [
@@ -72,6 +122,18 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 /// and the alternate screens (which bring the viewport back to the bottom). Full-screen programs
 /// toggle others (the cursor, 25) on every redraw; those stay in the byte stream.
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
+/// The private modes the emulator follows because the engine does them differently from xterm.js
+/// or not at all: reverse video (5), the application keypad (66), the first focus report
+/// (1004) and the saved cursor (1048). The alternate screens without a saved cursor (47, 1047),
+/// which the engine lacks too, are among the tracked ones.
+const ENGINE_PRIVATE_MODES: [u16; 4] = [5, 66, 1004, 1048];
+/// Private modes the engine has and xterm.js does not, which the engine is never told to switch
+/// on (the emulator answers DECRQM itself, and reports them as unknown): DECLRMM (69, left and right margins: with it on,
+/// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
+/// character keeps the width `wcwidth` gives it, as in xterm.js with Unicode 11 widths).
+const WITHHELD_PRIVATE_MODES: [u16; 2] = [69, 2027];
+/// A DECRQSS or XTGETTCAP request longer than this is dropped.
+const MAX_DCS_QUERY: usize = 256;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
 const MAX_CSI: usize = 4096;
 /// OSC payloads longer than this are dropped rather than buffered without bound.
@@ -84,6 +146,8 @@ pub struct StreamFilter {
     /// The sequence being read (CSI bytes, OSC prefix) or the payload being buffered.
     pending: Vec<u8>,
     osc_code: u32,
+    /// The string being passed on can carry an image.
+    picture: Option<Picture>,
     out: Vec<Segment>,
     bytes: Vec<u8>,
 }
@@ -94,6 +158,7 @@ impl Default for StreamFilter {
             state: State::Ground,
             pending: Vec::new(),
             osc_code: 0,
+            picture: None,
             out: Vec::new(),
             bytes: Vec::new(),
         }
@@ -115,6 +180,14 @@ impl StreamFilter {
     fn push(&mut self, segment: Segment) {
         self.flush_bytes();
         self.out.push(segment);
+    }
+
+    /// A string that was passed on is over.
+    fn end_string(&mut self) {
+        self.state = State::Ground;
+        if let Some(picture) = self.picture.take() {
+            self.push(Segment::Picture(picture));
+        }
     }
 
     /// Filter one read; returns the segments that are complete.
@@ -194,17 +267,35 @@ impl StreamFilter {
                     self.osc_code = 0;
                     self.state = State::OscCode;
                 }
-                b'P' | b'_' | b'^' | b'X' => {
+                b'P' => {
+                    self.pending.push(byte);
+                    self.state = State::DcsStart;
+                }
+                b'_' | b'^' | b'X' => {
                     self.bytes.extend_from_slice(&self.pending);
                     self.bytes.push(byte);
                     self.pending.clear();
                     self.state = State::StringPass;
+                    if byte == b'_' {
+                        self.picture = Some(Picture::Kitty);
+                    }
                 }
                 b'c' => {
                     self.bytes.extend_from_slice(b"\x1bc");
                     self.pending.clear();
                     self.state = State::Ground;
                     self.push(Segment::Reset { hard: true });
+                }
+                b'7' | b'8' => {
+                    self.bytes.push(0x1b);
+                    self.bytes.push(byte);
+                    self.pending.clear();
+                    self.state = State::Ground;
+                    self.push(if byte == b'7' {
+                        Segment::CursorSaved
+                    } else {
+                        Segment::CursorRestored
+                    });
                 }
                 0x1b => {
                     // ESC ESC: the first one stands alone.
@@ -270,6 +361,9 @@ impl StreamFilter {
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::OscPass;
+                    if self.osc_code == 1337 {
+                        self.picture = Some(Picture::Iterm);
+                    }
                     self.step_osc_pass(byte);
                 }
             }
@@ -303,18 +397,76 @@ impl StreamFilter {
                 self.bytes.push(byte);
                 match byte {
                     0x1b => self.state = State::StringEscape,
-                    0x18 | 0x1a => self.state = State::Ground,
+                    0x18 | 0x1a => self.end_string(),
                     _ => {}
                 }
             }
             State::StringEscape => {
                 self.bytes.push(byte);
-                self.state = if byte == b'\\' {
-                    State::Ground
+                if byte == b'\\' {
+                    self.end_string();
                 } else {
-                    State::StringPass
-                };
+                    self.state = State::StringPass;
+                }
             }
+            State::DcsStart => {
+                if matches!(byte, b'$' | b'+') {
+                    self.pending.clear();
+                    self.pending.push(byte);
+                    self.state = State::DcsQuery;
+                } else {
+                    // Sixel and the rest: for the engine, from the introducer on.
+                    self.bytes.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                    self.state = State::StringPass;
+                    self.picture = Some(Picture::Sixel);
+                    self.step(byte);
+                }
+            }
+            State::DcsQuery => match byte {
+                0x1b => self.state = State::DcsQueryEscape,
+                0x18 | 0x1a => {
+                    self.pending.clear();
+                    self.state = State::Ground;
+                }
+                _ if self.pending.len() == 1 && byte != b'q' => {
+                    // Not a request after all: the string is the engine's.
+                    self.bytes.extend_from_slice(b"\x1bP");
+                    self.bytes.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                    self.state = State::StringPass;
+                    self.picture = Some(Picture::Sixel);
+                    self.step(byte);
+                }
+                _ => {
+                    if self.pending.len() <= MAX_DCS_QUERY {
+                        self.pending.push(byte);
+                    }
+                }
+            },
+            State::DcsQueryEscape => {
+                self.finish_dcs_query();
+                if byte != b'\\' {
+                    // ESC ends the string and starts a new sequence.
+                    self.state = State::Escape;
+                    self.pending.push(0x1b);
+                    self.step(byte);
+                }
+            }
+        }
+    }
+
+    /// The end of a DECRQSS or XTGETTCAP request. xterm.js answers the first and has no
+    /// answer to the second, so neither reaches the engine, which would answer as Rio.
+    fn finish_dcs_query(&mut self) {
+        let request = std::mem::take(&mut self.pending);
+        self.state = State::Ground;
+        if request.len() <= MAX_DCS_QUERY
+            && let Some(setting) = request.strip_prefix(b"$q")
+        {
+            self.push(Segment::Query(Query::Status(
+                String::from_utf8_lossy(setting).into_owned(),
+            )));
         }
     }
 
@@ -322,7 +474,7 @@ impl StreamFilter {
     fn step_osc_pass(&mut self, byte: u8) {
         self.bytes.push(byte);
         match byte {
-            0x07 | 0x18 | 0x1a => self.state = State::Ground,
+            0x07 | 0x18 | 0x1a => self.end_string(),
             0x1b => self.state = State::StringEscape,
             _ => {}
         }
@@ -355,8 +507,12 @@ impl StreamFilter {
         match (private, intermediates, final_byte) {
             (None, false, b'm') => {
                 if sgr_needs_rewrite(body) {
-                    let rewritten = rewrite_sgr(body);
-                    self.bytes.extend_from_slice(&rewritten);
+                    for piece in rewrite_sgr(body) {
+                        match piece {
+                            SgrPiece::Codes(sequence) => self.bytes.extend_from_slice(&sequence),
+                            SgrPiece::Overline(on) => self.push(Segment::Overline(on)),
+                        }
+                    }
                 } else {
                     self.bytes.extend_from_slice(sequence);
                 }
@@ -364,16 +520,78 @@ impl StreamFilter {
             (None, false, b'J') if parse_first_param(body) == Some(2) => {
                 self.push(Segment::EraseDisplay)
             }
+            (None, false, b'J') if matches!(parse_first_param(body), Some(0 | 1)) => {
+                self.push(Segment::Erase {
+                    above: parse_first_param(body) == Some(1),
+                })
+            }
+            // DECSED 2: with `scrollOnEraseInDisplay` xterm.js scrolls the screen away for it
+            // as for ED 2, protected cells and all.
+            (Some(b'?'), false, b'J') if parse_first_param(&body[1..]) == Some(2) => {
+                self.push(Segment::EraseDisplay)
+            }
+            (None, false, b'Z') => {
+                let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                self.push(Segment::BackTab(count))
+            }
+            (None, false, b'S' | b'M') => {
+                let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                self.push(Segment::ScrollUp {
+                    count,
+                    at_cursor: final_byte == b'M',
+                })
+            }
+            // What the terminal is: xterm.js answers a request without a parameter or with 0,
+            // and no other.
+            (None, false, b'c') | (Some(b'>'), false, b'c' | b'q') => {
+                let params = if private.is_some() { &body[1..] } else { body };
+                if parse_first_param(params) == Some(0) {
+                    self.push(Segment::Query(match (private, final_byte) {
+                        (None, _) => Query::PrimaryAttributes,
+                        (_, b'c') => Query::SecondaryAttributes,
+                        _ => Query::Version,
+                    }));
+                }
+            }
+            (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(6) => {
+                self.push(Segment::Query(Query::CursorPosition))
+            }
+            (Some(b'?'), true, b'p') if body.last() == Some(&b'$') => {
+                let mode = parse_first_param(&body[1..body.len() - 1]).unwrap_or(0);
+                self.push(Segment::Query(Query::Mode {
+                    private: true,
+                    mode,
+                }))
+            }
+            (None, true, b'p') if body.last() == Some(&b'$') => {
+                let mode = parse_first_param(&body[..body.len() - 1]).unwrap_or(0);
+                self.push(Segment::Query(Query::Mode {
+                    private: false,
+                    mode,
+                }))
+            }
             (Some(b'?'), false, b'h' | b'l') => {
-                self.bytes.extend_from_slice(sequence);
                 let modes: Vec<u16> = body[1..]
                     .split(|b| *b == b';')
                     .filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u16>().ok())
                     .collect();
-                if modes
-                    .iter()
-                    .any(|mode| TRACKED_PRIVATE_MODES.contains(mode))
-                {
+                let tracked = |mode: &u16| {
+                    TRACKED_PRIVATE_MODES.contains(mode) || ENGINE_PRIVATE_MODES.contains(mode)
+                };
+                if final_byte == b'h' && modes.iter().any(|m| WITHHELD_PRIVATE_MODES.contains(m)) {
+                    let rest: Vec<String> = modes
+                        .iter()
+                        .filter(|mode| !WITHHELD_PRIVATE_MODES.contains(mode))
+                        .map(u16::to_string)
+                        .collect();
+                    if !rest.is_empty() {
+                        self.bytes
+                            .extend_from_slice(format!("\x1b[?{}h", rest.join(";")).as_bytes());
+                    }
+                } else {
+                    self.bytes.extend_from_slice(sequence);
+                }
+                if modes.iter().any(tracked) {
                     self.push(Segment::PrivateModes {
                         modes,
                         set: final_byte == b'h',
@@ -423,6 +641,14 @@ impl StreamFilter {
                     _ => Segment::ReportColors,
                 });
             }
+            (None, false, b's' | b'u') => {
+                self.bytes.extend_from_slice(sequence);
+                self.push(if final_byte == b's' {
+                    Segment::CursorSaved
+                } else {
+                    Segment::CursorRestored
+                });
+            }
             (None, true, b'p') if body == b"!" => {
                 self.bytes.extend_from_slice(sequence);
                 self.push(Segment::Reset { hard: false });
@@ -440,43 +666,27 @@ fn parse_first_param(body: &[u8]) -> Option<u32> {
     std::str::from_utf8(first).ok()?.parse().ok()
 }
 
-/// Whether `rewrite_sgr` would change an SGR body: the same walk over its parameters, without
-/// allocating, since nearly every SGR passes through unchanged.
+/// Whether `rewrite_sgr` would change an SGR body: nearly every SGR passes through unchanged.
+/// What the engine reads differently from xterm.js is SGR 21, and it has no overline (SGR 53
+/// and 55).
 fn sgr_needs_rewrite(body: &[u8]) -> bool {
+    if !body
+        .windows(2)
+        .any(|pair| matches!(pair, b"21" | b"53" | b"55"))
+    {
+        return false;
+    }
     let mut groups = body.split(|b| *b == b';');
     while let Some(group) = groups.next() {
-        if group.contains(&b':') {
-            let mut parts = group.split(|b| *b == b':');
-            let (first, mode, value, extra) =
-                (parts.next(), parts.next(), parts.next(), parts.next());
-            if extra.is_none()
-                && mode == Some(b"5")
-                && matches!(
-                    (first, value),
-                    (Some(b"38"), Some(b"7")) | (Some(b"48"), Some(b"0"))
-                )
-            {
-                return true;
-            }
-            continue;
-        }
         match group {
-            b"37" | b"40" => return true,
+            b"21" | b"53" | b"55" => return true,
             b"38" | b"48" | b"58" => {
-                let mut ahead = groups.clone();
-                let (mode, value) = (ahead.next(), ahead.next());
-                // `5;n` and `2;r;g;b` are arguments, not codes; anything else is read as a code.
-                let arguments = match mode {
+                // `5;n` and `2;r;g;b` are arguments, not codes.
+                let arguments = match groups.clone().next() {
                     Some(b"5") => 2,
                     Some(b"2") => 4,
                     _ => 0,
                 };
-                if arguments == 2
-                    && ((group == b"38" && value == Some(b"7"))
-                        || (group == b"48" && value == Some(b"0")))
-                {
-                    return true;
-                }
                 for _ in 0..arguments {
                     groups.next();
                 }
@@ -487,97 +697,64 @@ fn sgr_needs_rewrite(body: &[u8]) -> bool {
     false
 }
 
-/// Rewrite SGR 37, 40, 38;5;7 and 48;5;0 (in either the `;` or `:` form) to their truecolor
-/// stand-ins; everything else is kept byte for byte.
-fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(body);
-    let groups: Vec<&str> = text.split(';').collect();
-    let mut out: Vec<String> = Vec::with_capacity(groups.len());
-    let white = format!(
-        "38;2;{};{};{}",
-        ANSI_WHITE_FG_SENTINEL.0, ANSI_WHITE_FG_SENTINEL.1, ANSI_WHITE_FG_SENTINEL.2
-    );
-    let black = format!(
-        "48;2;{};{};{}",
-        ANSI_BLACK_BG_SENTINEL.0, ANSI_BLACK_BG_SENTINEL.1, ANSI_BLACK_BG_SENTINEL.2
-    );
-    let mut index = 0;
-    let mut changed = false;
-    while index < groups.len() {
-        let group = groups[index];
-        if group.contains(':') {
-            // Colon sub-parameters carry their own arguments.
-            let parts: Vec<&str> = group.split(':').collect();
-            match (parts[0], parts.get(1).copied(), parts.get(2).copied()) {
-                ("38", Some("5"), Some("7")) if parts.len() == 3 => {
-                    out.push(white.clone());
-                    changed = true;
-                }
-                ("48", Some("5"), Some("0")) if parts.len() == 3 => {
-                    out.push(black.clone());
-                    changed = true;
-                }
-                _ => out.push(group.to_string()),
-            }
-            index += 1;
-            continue;
+/// A piece of an SGR sequence as the engine gets it.
+#[derive(Debug, PartialEq, Eq)]
+enum SgrPiece {
+    /// A whole `CSI … m` for the engine.
+    Codes(Vec<u8>),
+    /// SGR 53 or 55, for the emulator.
+    Overline(bool),
+}
+
+/// An SGR sequence for the engine: SGR 21 becomes `4:2` (a double underline in xterm.js, "not
+/// bold" to the engine), and the sequence is cut at SGR 53 and 55, which the emulator does.
+/// Everything else is kept byte for byte.
+fn rewrite_sgr(body: &[u8]) -> Vec<SgrPiece> {
+    let mut pieces = Vec::new();
+    let mut codes: Vec<&[u8]> = Vec::new();
+    let pass = |codes: &mut Vec<&[u8]>, pieces: &mut Vec<SgrPiece>| {
+        if !codes.is_empty() {
+            let mut sequence = b"\x1b[".to_vec();
+            sequence.extend(codes.join(&b';'));
+            sequence.push(b'm');
+            pieces.push(SgrPiece::Codes(sequence));
+            codes.clear();
         }
+    };
+    let mut groups = body.split(|b| *b == b';');
+    while let Some(group) = groups.next() {
         match group {
-            "37" => {
-                out.push(white.clone());
-                changed = true;
-                index += 1;
+            b"21" => codes.push(b"4:2"),
+            b"53" | b"55" => {
+                pass(&mut codes, &mut pieces);
+                pieces.push(SgrPiece::Overline(group == b"53"));
             }
-            "40" => {
-                out.push(black.clone());
-                changed = true;
-                index += 1;
-            }
-            "38" | "48" | "58" => {
-                let mode = groups.get(index + 1).copied();
-                let take = match mode {
-                    Some("5") => 3,
-                    Some("2") => 5,
-                    _ => 1,
+            b"38" | b"48" | b"58" => {
+                codes.push(group);
+                let arguments = match groups.clone().next() {
+                    Some(b"5") => 2,
+                    Some(b"2") => 4,
+                    _ => 0,
                 };
-                if take == 3 && groups.get(index + 2).is_some() {
-                    let value = groups[index + 2];
-                    if group == "38" && value == "7" {
-                        out.push(white.clone());
-                        changed = true;
-                        index += 3;
-                        continue;
-                    }
-                    if group == "48" && value == "0" {
-                        out.push(black.clone());
-                        changed = true;
-                        index += 3;
-                        continue;
+                for _ in 0..arguments {
+                    if let Some(argument) = groups.next() {
+                        codes.push(argument);
                     }
                 }
-                let end = (index + take).min(groups.len());
-                out.extend(groups[index..end].iter().map(|g| g.to_string()));
-                index = end;
             }
-            _ => {
-                out.push(group.to_string());
-                index += 1;
-            }
+            _ => codes.push(group),
         }
     }
-    let mut sequence = b"\x1b[".to_vec();
-    if changed {
-        sequence.extend_from_slice(out.join(";").as_bytes());
-    } else {
-        sequence.extend_from_slice(body);
-    }
-    sequence.push(b'm');
-    sequence
+    pass(&mut codes, &mut pieces);
+    pieces
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An SGR code the filter spells differently for the engine, and what it becomes.
+    const REWRITTEN: (&str, &str) = ("21", "4:2");
 
     fn run(chunks: &[&[u8]]) -> Vec<Segment> {
         let mut filter = StreamFilter::new();
@@ -672,35 +849,79 @@ mod tests {
         );
     }
 
+    /// A string that can carry an image and what follows it, as they come out: the emulator
+    /// is told where the string ends.
+    fn string_then(string: &str, picture: Picture, rest: &str) -> Vec<Segment> {
+        let mut segments = vec![bytes(string), Segment::Picture(picture)];
+        if !rest.is_empty() {
+            segments.push(bytes(rest));
+        }
+        segments
+    }
+
     #[test]
     fn passes_other_osc_and_string_sequences_untouched() {
         let title = "\x1b]0;my title\x07x";
         assert_eq!(run(&[title.as_bytes()]), [bytes(title)]);
-        let kitty = "\x1b_Ga=T,f=100;iVBORw0KGgo=\x1b\\y";
+        let kitty = "\x1b_Ga=T,f=100;iVBORw0KGgo=\x1b\\";
+        let sent = format!("{kitty}y");
         assert_eq!(
-            run(&[&kitty.as_bytes()[..10], &kitty.as_bytes()[10..]]),
-            [bytes(kitty)]
+            run(&[&sent.as_bytes()[..10], &sent.as_bytes()[10..]]),
+            string_then(kitty, Picture::Kitty, "y")
         );
+        for file in [
+            "\x1b]1337;File=inline=1:iVBORw0KGgo=\x07",
+            "\x1b]1337;File=inline=1:iVBORw0KGgo=\x1b\\",
+        ] {
+            let sent = format!("{file}y");
+            assert_eq!(
+                run(&[sent.as_bytes()]),
+                string_then(file, Picture::Iterm, "y")
+            );
+            let (head, tail) = sent.as_bytes().split_at(file.len() - 1);
+            assert_eq!(run(&[head, tail]), string_then(file, Picture::Iterm, "y"));
+        }
+        // A privacy message and a start of string carry none.
+        let other = "\x1b^note\x1b\\\x1bXnote\x1b\\y";
+        assert_eq!(run(&[other.as_bytes()]), [bytes(other)]);
         let hyperlink = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
         assert_eq!(run(&[hyperlink.as_bytes()]), [bytes(hyperlink)]);
     }
 
     #[test]
-    fn rewrites_explicit_white_and_black() {
+    fn spells_the_double_underline_for_the_engine_and_keeps_the_colors() {
+        assert_eq!(run(&[b"\x1b[21m"]), [bytes("\x1b[4:2m")]);
+        // An overline is the emulator's: the codes around it reach the engine in their order.
+        assert_eq!(run(&[b"\x1b[53m"]), [Segment::Overline(true)]);
         assert_eq!(
-            run(&[b"\x1b[1;37;40m"]),
-            [bytes("\x1b[1;38;2;1;2;7;48;2;1;2;0m")]
+            run(&[b"a\x1b[1;53;31mb\x1b[55;0mc\x1b[53;m"]),
+            [
+                bytes("a\x1b[1m"),
+                Segment::Overline(true),
+                bytes("\x1b[31mb"),
+                Segment::Overline(false),
+                bytes("\x1b[0mc"),
+                Segment::Overline(true),
+                bytes("\x1b[m"),
+            ]
         );
         assert_eq!(
-            run(&[b"\x1b[38;5;7m\x1b[48:5:0m"]),
-            [bytes("\x1b[38;2;1;2;7m\x1b[48;2;1;2;0m")]
+            run(&[b"\x1b[38;5;53;48;2;53;55;53m"]),
+            [bytes("\x1b[38;5;53;48;2;53;55;53m")]
         );
-        // Values inside extended colors are not SGR codes.
         assert_eq!(
-            run(&[b"\x1b[38;2;37;40;37m\x1b[38;5;40m"]),
-            [bytes("\x1b[38;2;37;40;37m\x1b[38;5;40m")]
+            run(&[b"\x1b[1;21;38;5;21;48;2;21;21;21;58;5;21;21m"]),
+            [bytes("\x1b[1;4:2;38;5;21;48;2;21;21;21;58;5;21;4:2m")]
         );
-        assert_eq!(run(&[b"\x1b[>4;1m"]), [bytes("\x1b[>4;1m")]);
+        // ANSI white and black are the engine's own colors 7 and 0.
+        for kept in [
+            "\x1b[1;37;40m",
+            "\x1b[38;5;7m\x1b[48:5:0m",
+            "\x1b[38:5:21m",
+            "\x1b[>4;1m",
+        ] {
+            assert_eq!(run(&[kept.as_bytes()]), [bytes(kept)]);
+        }
     }
 
     #[test]
@@ -709,7 +930,10 @@ mod tests {
             run(&[b"x\x1b[2Jy"]),
             [bytes("x"), Segment::EraseDisplay, bytes("y")]
         );
-        assert_eq!(run(&[b"\x1b[J\x1b[3J"]), [bytes("\x1b[J\x1b[3J")]);
+        assert_eq!(
+            run(&[b"\x1b[J\x1b[3J"]),
+            [Segment::Erase { above: false }, bytes("\x1b[3J")]
+        );
         assert_eq!(
             run(&[b"\x1bc"]),
             [bytes("\x1bc"), Segment::Reset { hard: true }]
@@ -775,8 +999,20 @@ mod tests {
             "2;38;2;255;95;95;4;24",
             "0;38;5;244;48;5;0",
             "x;37",
+            "21",
+            "1;21;4",
+            "38;5;21",
+            "38;2;21;21;21;21",
+            "21:1",
+            "121;210",
+            "53",
+            "1;55;4",
+            "38;5;53",
+            "48;2;53;55;53;53",
+            "153;550",
         ] {
             let unchanged = [b"\x1b[", body.as_bytes(), b"m"].concat();
+            let unchanged = vec![SgrPiece::Codes(unchanged)];
             assert_eq!(
                 sgr_needs_rewrite(body.as_bytes()),
                 rewrite_sgr(body.as_bytes()) != unchanged,
@@ -784,8 +1020,8 @@ mod tests {
             );
         }
         // And on random parameter lists made of the codes that matter.
-        const TOKENS: [&str; 12] = [
-            "0", "1", "2", "5", "7", "37", "38", "40", "48", "58", "255", "",
+        const TOKENS: [&str; 16] = [
+            "0", "1", "2", "5", "7", "37", "38", "40", "48", "58", "255", "", "21", "4", "53", "55",
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |bound: usize| {
@@ -804,6 +1040,7 @@ mod tests {
                 body.push_str(TOKENS[next(TOKENS.len())]);
             }
             let unchanged = [b"\x1b[", body.as_bytes(), b"m"].concat();
+            let unchanged = vec![SgrPiece::Codes(unchanged)];
             assert_eq!(
                 sgr_needs_rewrite(body.as_bytes()),
                 rewrite_sgr(body.as_bytes()) != unchanged,
@@ -815,9 +1052,10 @@ mod tests {
     #[test]
     fn passes_long_strings_through_across_reads() {
         let payload = "A".repeat(10_000);
-        let sixel = format!("\x1bPq#0;2;0;0;0{payload}\x1b\\z");
-        let (head, tail) = sixel.as_bytes().split_at(4_000);
-        assert_eq!(run(&[head, tail]), [bytes(&sixel)]);
+        let sixel = format!("\x1bPq#0;2;0;0;0{payload}\x1b\\");
+        let sent = format!("{sixel}z");
+        let (head, tail) = sent.as_bytes().split_at(4_000);
+        assert_eq!(run(&[head, tail]), string_then(&sixel, Picture::Sixel, "z"));
         let osc = format!("\x1b]7;file://host/{payload}\x07z");
         let (head, tail) = osc.as_bytes().split_at(4_000);
         assert_eq!(
@@ -885,12 +1123,12 @@ mod tests {
             let (head, tail) = long.as_bytes().split_at(cut);
             assert_eq!(run(&[head, tail]), [bytes(&long)], "cut at {cut}");
         }
-        let sgr = "\x1b[1;37;4mx";
+        let sgr = format!("\x1b[1;{};4mx", REWRITTEN.0);
         for cut in 1..sgr.len() {
             let (head, tail) = sgr.as_bytes().split_at(cut);
             assert_eq!(
                 run(&[head, tail]),
-                [bytes("\x1b[1;38;2;1;2;7;4mx")],
+                [bytes(&format!("\x1b[1;{};4mx", REWRITTEN.1))],
                 "cut at {cut}"
             );
         }
@@ -913,6 +1151,121 @@ mod tests {
 
     #[test]
     fn keeps_a_split_csi_until_it_completes() {
-        assert_eq!(run(&[b"\x1b[3", b"7mA"]), [bytes("\x1b[38;2;1;2;7mA")]);
+        let (head, tail) = REWRITTEN.0.split_at(1);
+        assert_eq!(
+            run(&[
+                format!("\x1b[{head}").as_bytes(),
+                format!("{tail}mA").as_bytes()
+            ]),
+            [bytes(&format!("\x1b[{}mA", REWRITTEN.1))]
+        );
+    }
+
+    #[test]
+    fn keeps_from_the_engine_what_the_emulator_does_in_its_place() {
+        assert_eq!(
+            run(&[b"a\x1b[0Jb\x1b[1J\x1b[?2J\x1b[?J"]),
+            [
+                bytes("a"),
+                Segment::Erase { above: false },
+                bytes("b"),
+                Segment::Erase { above: true },
+                Segment::EraseDisplay,
+                bytes("\x1b[?J"),
+            ]
+        );
+        assert_eq!(
+            run(&[b"\x1b[Z\x1b[3Z\x1b[2I"]),
+            [Segment::BackTab(1), Segment::BackTab(3), bytes("\x1b[2I")]
+        );
+        let scroll = |count, at_cursor| Segment::ScrollUp { count, at_cursor };
+        assert_eq!(
+            run(&[b"\x1b[S\x1b[2M\x1b[T\x1b[L\x1b[?1;1;0S"]),
+            [
+                scroll(1, false),
+                scroll(2, true),
+                bytes("\x1b[T\x1b[L\x1b[?1;1;0S")
+            ]
+        );
+        // The engine is told of a saved and a restored cursor, and so is the emulator.
+        assert_eq!(
+            run(&[b"\x1b7\x1b8\x1b[s\x1b[u"]),
+            [
+                bytes("\x1b7"),
+                Segment::CursorSaved,
+                bytes("\x1b8"),
+                Segment::CursorRestored,
+                bytes("\x1b[s"),
+                Segment::CursorSaved,
+                bytes("\x1b[u"),
+                Segment::CursorRestored,
+            ]
+        );
+        // Modes xterm.js does not have are never switched on.
+        assert_eq!(
+            run(&[b"\x1b[?2027h\x1b[?25;69h\x1b[?69l"]),
+            [bytes("\x1b[?25h\x1b[?69l")]
+        );
+    }
+
+    #[test]
+    fn takes_the_questions_the_emulator_answers_as_xterm_js() {
+        let query = Segment::Query;
+        assert_eq!(
+            run(&[b"\x1b[c\x1b[0c\x1b[>c\x1b[>0q\x1b[=c"]),
+            [
+                query(Query::PrimaryAttributes),
+                query(Query::PrimaryAttributes),
+                query(Query::SecondaryAttributes),
+                query(Query::Version),
+                bytes("\x1b[=c"),
+            ]
+        );
+        // A request with another parameter has no answer in xterm.js, and none from the engine.
+        assert_eq!(run(&[b"\x1b[1c\x1b[>1c\x1b[>2q"]), []);
+        assert_eq!(
+            run(&[b"\x1b[?6n\x1b[6n\x1b[?2027$p\x1b[?69$p\x1b[?25$p\x1b[4$p"]),
+            [
+                query(Query::CursorPosition),
+                bytes("\x1b[6n"),
+                query(Query::Mode {
+                    private: true,
+                    mode: 2027,
+                }),
+                query(Query::Mode {
+                    private: true,
+                    mode: 69,
+                }),
+                query(Query::Mode {
+                    private: true,
+                    mode: 25,
+                }),
+                query(Query::Mode {
+                    private: false,
+                    mode: 4,
+                }),
+            ]
+        );
+        // DECSTR and DECSCL end in `p` as well and are not questions.
+        assert_eq!(
+            run(&[b"\x1b[62;1\"p\x1b[!p"]),
+            [bytes("\x1b[62;1\"p\x1b[!p"), Segment::Reset { hard: false }]
+        );
+        // DECRQSS is answered, XTGETTCAP is not; both end at ST, in one read or several.
+        assert_eq!(
+            run(&[b"\x1bP$q q\x1b\\x\x1bP+q544e\x1b\\y"]),
+            [query(Query::Status(" q".to_string())), bytes("xy")]
+        );
+        assert_eq!(
+            run(&[b"\x1bP", b"$", b"qr\x1b", b"\\"]),
+            [query(Query::Status("r".to_string()))]
+        );
+        // Sixel and every other device control string is the engine's.
+        for string in ["\x1bPq#0~\x1b\\", "\x1bP0;1;0q~-\x1b\\", "\x1bP$x\x1b\\"] {
+            let segments = string_then(string, Picture::Sixel, "");
+            assert_eq!(run(&[string.as_bytes()]), segments);
+            let (first, rest) = string.as_bytes().split_at(3);
+            assert_eq!(run(&[first, rest]), segments);
+        }
     }
 }

@@ -50,7 +50,8 @@ fn a_combining_mark_after_the_last_column_joins_the_character_there() {
     // NFD text (macOS file names): the accent belongs to the c in the last column.
     let mut term = emulator(3, 3);
     term.write("abc\u{301}d".as_bytes());
-    assert_eq!(row(&term, 0), "ab\u{107}");
+    // The engine keeps the mark as the program sent it, as xterm.js does.
+    assert_eq!(row(&term, 0), "abc\u{301}");
     assert_eq!(row(&term, 1), "d");
 }
 
@@ -114,11 +115,17 @@ fn selective_erase_keeps_protected_cells() {
     let mut term = emulator(10, 3);
     term.write(b"ab\x1b[1\"qCD\x1b[0\"qef\x1b[?2K");
     assert_eq!(row(&term, 0), "  CD");
-    term.write(b"\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[?2J");
+    term.write(b"\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[H\x1b[?J\x1b[2;1H");
     assert_eq!(row(&term, 0), "  CD");
     assert_eq!(row(&term, 1), "  CD");
 
     // Plain EL erases protected cells too.
     term.write(b"\x1b[2K");
     assert_eq!(row(&term, 1), "");
+
+    // DECSED 2 is ED 2 in xterm.js as Muxus sets it up (`scrollOnEraseInDisplay`): the screen
+    // scrolls into the scrollback, protected cells and all.
+    term.write(b"\x1b[?2J");
+    assert_eq!(row(&term, 0), "");
+    assert_eq!(line_text(&term, 0).unwrap(), "  CD");
 }
