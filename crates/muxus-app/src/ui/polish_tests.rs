@@ -1460,3 +1460,88 @@ fn a_files_pane_gives_the_keyboard_back_to_what_had_it_last(cx: &mut TestAppCont
     go_to(&files, cx);
     assert!(at(KeyboardStop::Listing, cx));
 }
+
+/// A `NestedMenu` that stays on the page when it closes fades out over the 120 ms it faded
+/// in (`open={!!ctxMenu}` in `useTerminalClipboard.tsx`, `open={!!terminalMenu}` in
+/// `TopBar.tsx`; MUI keeps the menu until its `Fade` is through). The menu of a tab is
+/// taken off the page as it closes (`TabStrip.tsx`), so it is gone at once, like the
+/// window's other menus. Here every menu was gone from one frame to the next.
+#[gpui::test]
+fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &mut TestAppContext) {
+    use crate::ui::shell::ShellMenu;
+    use crate::ui::top_bar::nested_menu_fade_out;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a"], cx);
+    let position = point(px(300.), px(200.));
+    let show = |menu: Option<ShellMenu>, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.menu = menu;
+                cx.notify();
+            })
+            .unwrap();
+        frame(&window, cx);
+    };
+    let leaving = |cx: &mut TestAppContext| {
+        let kept = window
+            .update(cx, |shell, _, _| shell.menu_leaving.is_some())
+            .unwrap();
+        (kept, painted(&window, "shell-menu-leaving", cx))
+    };
+    let longer_than_the_fade = Duration::from_millis(180);
+    let of_the_selection = ShellMenu::Terminal {
+        tab_id: ids[0].clone(),
+        position,
+        selection: String::new(),
+    };
+    let of_the_tab = ShellMenu::Tab {
+        tab_id: ids[0].clone(),
+        position,
+    };
+    assert_eq!(nested_menu_fade_out(&of_the_selection), Some(120));
+    assert_eq!(
+        nested_menu_fade_out(&ShellMenu::TerminalActions { position }),
+        Some(120)
+    );
+    assert_eq!(nested_menu_fade_out(&of_the_tab), None);
+    assert_eq!(
+        nested_menu_fade_out(&ShellMenu::Workspaces { position }),
+        None
+    );
+
+    // The menu of what a terminal has selected: open, nothing is on its way out.
+    show(Some(of_the_selection.clone()), cx);
+    assert_eq!(leaving(cx), (false, None));
+    // It closes, as the row that was chosen closes it: its picture stays where the menu
+    // was, and is gone when the fade is through.
+    show(None, cx);
+    let (kept, picture) = leaving(cx);
+    assert!(kept);
+    assert_eq!(picture.expect("the picture of the menu").origin, position);
+    std::thread::sleep(longer_than_the_fade);
+    frame(&window, cx);
+    assert_eq!(leaving(cx), (false, None));
+
+    // The top bar's menu of the terminal in front, closed by a press beside it.
+    show(Some(ShellMenu::TerminalActions { position }), cx);
+    window
+        .update(cx, |shell, _, cx| shell.close_menu(cx))
+        .unwrap();
+    frame(&window, cx);
+    assert!(leaving(cx).0 && leaving(cx).1.is_some());
+    // Another menu opens while it fades: the two are there together for that long.
+    show(Some(ShellMenu::Workspaces { position }), cx);
+    assert!(leaving(cx).0);
+    std::thread::sleep(longer_than_the_fade);
+    frame(&window, cx);
+    assert_eq!(leaving(cx), (false, None));
+    // And the menu that does not fade leaves nothing behind.
+    show(None, cx);
+    assert_eq!(leaving(cx), (false, None));
+
+    // The menu of a tab is gone with the frame that closes it.
+    show(Some(of_the_tab), cx);
+    show(None, cx);
+    assert_eq!(leaving(cx), (false, None));
+}

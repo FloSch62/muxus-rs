@@ -84,6 +84,10 @@ pub struct AppShell {
     /// The views of the hosts tabs (`ui::hosts_tab`).
     pub hosts_tabs: crate::ui::hosts_tab::HostsTabs,
     pub menu: Option<ShellMenu>,
+    /// The menu that has closed and still fades out, with the moment it closed, and the
+    /// menu the last frame showed (`ui::top_bar::follow_menu`).
+    pub(crate) menu_leaving: Option<(ShellMenu, std::time::Instant)>,
+    pub(crate) menu_shown: Option<ShellMenu>,
     pub focus_mode: bool,
     pub workspace_name: String,
     /// Forwards the backend reports (the top bar badge). The backend is not
@@ -249,6 +253,8 @@ impl AppShell {
             launch_guard: LaunchGuard::default(),
             hosts_tabs: Default::default(),
             menu: None,
+            menu_leaving: None,
+            menu_shown: None,
             focus_mode: false,
             workspace_name: "Unsaved workspace".into(),
             alt_held: false,
@@ -692,8 +698,13 @@ impl Render for AppShell {
         if !self.focus_mode && self.prefs.show_status_bar {
             root = root.child(self.render_status_bar(window, cx));
         }
+        if let Some((menu, left)) = self.follow_menu() {
+            // Drawn anew for every frame until nothing of it is left.
+            window.request_animation_frame();
+            root = root.child(self.render_shell_menu(menu, Some(left), window, cx));
+        }
         if let Some(menu) = self.menu.clone() {
-            root = root.child(self.render_shell_menu(menu, window, cx));
+            root = root.child(self.render_shell_menu(menu, None, window, cx));
         }
         if let Some((dialog, _)) = &self.paste_dialog {
             root = root.child(dialog.clone());

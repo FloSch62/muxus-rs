@@ -666,9 +666,36 @@ impl AppShell {
         self.report_workspace(task, |workspace| opened_message(&workspace.name), cx);
     }
 
+    /// What is left of the menu that has closed, for the frame about to be drawn: the menu
+    /// the last frame showed and this one does not sets off on its way out where the
+    /// client's does ([`nested_menu_fade_out`]), and is forgotten once nothing of it is
+    /// left. However a menu closes, this sees it: most of them are closed by the row that
+    /// was chosen.
+    pub(crate) fn follow_menu(&mut self) -> Option<(ShellMenu, f32)> {
+        use std::mem::discriminant;
+        let closed = self.menu_shown.take().filter(|was| {
+            let open = self.menu.as_ref();
+            open.is_none_or(|now| discriminant(now) != discriminant(was))
+        });
+        if let Some(closed) = closed.filter(|menu| nested_menu_fade_out(menu).is_some()) {
+            self.menu_leaving = Some((closed, std::time::Instant::now()));
+        }
+        self.menu_shown = self.menu.clone();
+        let (menu, since) = self.menu_leaving.clone()?;
+        let left = nested_menu_fade_out(&menu)
+            .and_then(|ms| menu::fade_left(since.elapsed(), std::time::Duration::from_millis(ms)));
+        if left.is_none() {
+            self.menu_leaving = None;
+        }
+        Some((menu, left?))
+    }
+
+    /// The menu `menu` where it opens; with `left`, the picture of it that is left while it
+    /// fades out.
     pub fn render_shell_menu(
         &mut self,
         menu: ShellMenu,
+        left: Option<f32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -716,6 +743,12 @@ impl AppShell {
                 .into_any_element();
             }
         };
+        if let Some(left) = left {
+            let content = content.debug_selector(|| "shell-menu-leaving".into());
+            return menu::popup(position, dismiss, content)
+                .leaving(left)
+                .into_any_element();
+        }
         let popup = menu::popup(position, dismiss, content);
         match fade {
             Some(ms) => popup.fade_in(ms).into_any_element(),
@@ -732,6 +765,21 @@ pub(crate) fn nested_menu_fade(menu: &ShellMenu) -> Option<u64> {
     matches!(
         menu,
         ShellMenu::Tab { .. } | ShellMenu::Terminal { .. } | ShellMenu::TerminalActions { .. }
+    )
+    .then_some(120)
+}
+
+/// A `NestedMenu` that stays on the page when it closes fades out as it faded in (MUI's
+/// `Fade` runs `transitionDuration` both ways, and the menu is kept until it is through):
+/// the menu of what a terminal has selected (`open={!!ctxMenu}` in
+/// `useTerminalClipboard.tsx`) and the top bar's menu of the terminal in front
+/// (`open={!!terminalMenu}` in `TopBar.tsx`). The menu of a tab is taken off the page as
+/// it closes (`{menu && menuTab && <TabContextMenu … />}` in `TabStrip.tsx`, the menu
+/// itself always `open`): it is gone at once, like the menus that do not fade in.
+pub(crate) fn nested_menu_fade_out(menu: &ShellMenu) -> Option<u64> {
+    matches!(
+        menu,
+        ShellMenu::Terminal { .. } | ShellMenu::TerminalActions { .. }
     )
     .then_some(120)
 }
