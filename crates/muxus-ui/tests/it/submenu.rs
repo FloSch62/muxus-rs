@@ -1,18 +1,39 @@
 //! A submenu from the keyboard (`NestedMenu.tsx`): Right opens the list off
 //! its row and moves into it, the arrows walk that list alone, Escape and
 //! Left close it and give the row the keyboard back, and Tab closes the whole
-//! menu.
+//! menu. And with the pointer: a click opens the list at once, and the list
+//! stays while the pointer goes from its row into it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, ParentElement,
-    Render, Styled, TestAppContext, VisualTestContext, Window, div, point, px,
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, Modifiers,
+    ParentElement, Pixels, Point, Render, Styled, TestAppContext, VisualTestContext, Window, div,
+    point, px,
 };
 use muxus_ui::theme::{ActiveTheme, Mode};
 use muxus_ui::widgets::menu::{paper, popup};
+use muxus_ui::widgets::submenu::{CLOSE_DELAY, OPEN_DELAY};
 use muxus_ui::widgets::{MenuItem, Submenu};
+
+/// The menu is 200 wide at (100, 100): 5 of padding, then rows of 32.
+const MENU_WIDTH: f32 = 200.;
+
+/// The middle of the row "Move to", the second of the menu.
+fn submenu_row() -> Point<Pixels> {
+    point(px(200.), px(100. + 5. + 32. + 16.))
+}
+
+/// The middle of the row "Right", the second of the list: the list opens 8 beside its row,
+/// which ends 5 inside the menu, and 6 above it.
+fn second_row_of_the_list() -> Point<Pixels> {
+    point(
+        px(100. + MENU_WIDTH - 5. + 8. + 100.),
+        px(100. + 5. + 32. - 6. + 5. + 32. + 16.),
+    )
+}
 
 type Log = Rc<RefCell<Vec<String>>>;
 
@@ -39,6 +60,7 @@ impl Render for Scene {
                     .on_click(move |_, _, _| log.borrow_mut().push(name.to_string()))
             };
             let menu = paper(&theme)
+                .w(px(MENU_WIDTH))
                 .child(item("Open"))
                 .child(
                     Submenu::new("move", "Move to")
@@ -153,4 +175,61 @@ fn another_key_on_the_row_closes_its_list_and_moves_on(cx: &mut TestAppContext) 
     // row for "Close".
     press(cx, "down right left down enter");
     assert_eq!(log.borrow().as_slice(), ["Close"]);
+}
+
+/// Let `time` pass, with the frames that follow what a timer did.
+fn rest(cx: &mut VisualTestContext, time: Duration) {
+    cx.executor().advance_clock(time);
+    frame(cx);
+    frame(cx);
+}
+
+/// A press leaves the keyboard on the row that had it, as on every row of a menu, so a
+/// click that came before the pointer had rested on the row opened a list that closed in
+/// the same frame.
+#[gpui::test]
+fn a_click_opens_the_list_before_the_pointer_rested_on_its_row(cx: &mut TestAppContext) {
+    let (_view, cx, log) = scene(cx);
+    cx.simulate_click(submenu_row(), Modifiers::default());
+    frame(cx);
+    frame(cx);
+    // The list is open and has the keyboard: Enter presses its first row.
+    press(cx, "enter");
+    assert_eq!(log.borrow().as_slice(), ["Left"]);
+}
+
+/// One move of the pointer can take it from the row over the gap into the list. The row
+/// then hears that it was left after the list heard that it was entered, and its timer
+/// closed the list under the pointer.
+#[gpui::test]
+fn the_list_stays_when_one_move_takes_the_pointer_from_its_row_into_it(cx: &mut TestAppContext) {
+    let (_view, cx, log) = scene(cx);
+    cx.simulate_mouse_move(submenu_row(), None, Modifiers::default());
+    rest(cx, OPEN_DELAY + Duration::from_millis(40));
+    cx.simulate_mouse_move(second_row_of_the_list(), None, Modifiers::default());
+    rest(cx, CLOSE_DELAY + Duration::from_millis(60));
+    cx.simulate_click(second_row_of_the_list(), Modifiers::default());
+    frame(cx);
+    assert_eq!(log.borrow().as_slice(), ["Right"]);
+}
+
+/// The list still closes once the pointer has left it and its row.
+#[gpui::test]
+fn the_list_closes_after_the_pointer_left_it_and_its_row(cx: &mut TestAppContext) {
+    let (_view, cx, log) = scene(cx);
+    cx.simulate_mouse_move(submenu_row(), None, Modifiers::default());
+    rest(cx, OPEN_DELAY + Duration::from_millis(40));
+    cx.simulate_mouse_move(second_row_of_the_list(), None, Modifiers::default());
+    rest(cx, Duration::from_millis(40));
+    // Onto "Open", the first row of the menu.
+    cx.simulate_mouse_move(
+        point(px(200.), px(100. + 5. + 16.)),
+        None,
+        Modifiers::default(),
+    );
+    rest(cx, CLOSE_DELAY + Duration::from_millis(60));
+    // Where the list was is the backdrop again: a click there closes the menu.
+    cx.simulate_click(second_row_of_the_list(), Modifiers::default());
+    frame(cx);
+    assert_eq!(log.borrow().as_slice(), ["dismissed"]);
 }
