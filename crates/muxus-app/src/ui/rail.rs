@@ -23,7 +23,7 @@ use muxus_app::state::rail_outline::{Outline, Seg, carve_half, connector};
 use muxus_app::state::sidebar_rail::{
     CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailAction, RailCarveEnd, RailEntry, RailItemId,
     appearance_label, badge_text, forwarding_label, pin_label, rail_ease, rail_entries,
-    rail_items_left_out, rail_key_target, revealed_width, roving_view, shown_view,
+    rail_items_left_out, rail_key_target, rail_motion_ms, revealed_width, roving_view, shown_view,
     source_control_label, transition, view_meta, view_order,
 };
 use muxus_app::state::ui::{EnvironmentsScope, ShowsSidebar, SidebarState, SidebarView};
@@ -645,8 +645,9 @@ impl AppShell {
                 .rail
                 .connector
                 .get_or_insert_with(|| Glide::at_rest(top));
-            glide.head_for(top, CONNECTOR_SLIDE_MS);
-            let (at, sliding) = glide.now(CONNECTOR_SLIDE_MS);
+            let lasts = rail_motion_ms(CONNECTOR_SLIDE_MS, cx.reduce_motion());
+            glide.head_for(top, lasts);
+            let (at, sliding) = glide.now(lasts);
             if sliding {
                 window.request_animation_frame();
             }
@@ -711,8 +712,9 @@ impl AppShell {
                 .reveals
                 .entry(id)
                 .or_insert_with(|| Glide::at_rest(0.));
-            glide.head_for(if revealed { 1. } else { 0. }, RAIL_MOTION_MS as f32);
-            let (reveal, moving) = glide.now(RAIL_MOTION_MS as f32);
+            let lasts = rail_motion_ms(RAIL_MOTION_MS as f32, cx.reduce_motion());
+            glide.head_for(if revealed { 1. } else { 0. }, lasts);
+            let (reveal, moving) = glide.now(lasts);
             if moving {
                 window.request_animation_frame();
             }

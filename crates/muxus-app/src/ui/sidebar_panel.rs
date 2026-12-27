@@ -8,7 +8,7 @@ use muxus_app::sidebar_width::{DEFAULT_SIDEBAR_WIDTH, clamp_sidebar_width};
 use muxus_app::state::flow_geometry::{CARD_INSET, CARD_RADIUS, rail_width};
 use muxus_app::state::sidebar_rail::{
     ENVIRONMENTS_PANEL_LABEL, SOURCE_CONTROL_PANEL_LABEL, VIEW_SETTLE_MS, VIEW_SETTLE_OFFSET,
-    frame_width, transition, view_ease, view_meta,
+    frame_width, rail_motion_ms, transition, view_ease, view_meta,
 };
 use muxus_app::state::ui::SidebarView;
 use muxus_store::prefs::layout::{
@@ -246,7 +246,8 @@ impl AppShell {
         // way from the left (`muxus-sidebar-view`).
         if let Some(since) = self.rail.front_since() {
             let elapsed = since.elapsed().as_secs_f32() * 1000.;
-            let (at, settling) = transition(0., 1., elapsed, VIEW_SETTLE_MS, view_ease);
+            let lasts = rail_motion_ms(VIEW_SETTLE_MS, cx.reduce_motion());
+            let (at, settling) = transition(0., 1., elapsed, lasts, view_ease);
             if settling {
                 window.request_animation_frame();
                 views = views

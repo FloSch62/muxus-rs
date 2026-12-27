@@ -393,6 +393,13 @@ pub fn view_ease(progress: f32) -> f32 {
     cubic_bezier(0.2, 0., 0., 1., progress)
 }
 
+/// How long a move of the rail or of its panel takes: no time where less motion is asked for
+/// (`'@media (prefers-reduced-motion: reduce)': { transition: 'none' }` of `RailItem.tsx`,
+/// and of the connector and the view that settles in `Sidebar.tsx`).
+pub fn rail_motion_ms(duration_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion { 0. } else { duration_ms }
+}
+
 /// Where a value is on its way from `from` to `to`, `elapsed_ms` into a transition of
 /// `duration_ms`, and whether it is still on its way.
 pub fn transition(
@@ -424,6 +431,22 @@ mod tests {
 
     fn ids(entries: &[RailEntry]) -> Vec<RailItemId> {
         entries.iter().map(|entry| entry.id).collect()
+    }
+
+    /// `prefers-reduced-motion`: a label is out of the rail, the connector at its item and a
+    /// view in its place at once; the rail takes its time otherwise.
+    #[test]
+    fn the_rail_does_not_move_where_less_motion_is_asked_for() {
+        let label = crate::state::flow_geometry::RAIL_MOTION_MS as f32;
+        for lasts in [label, CONNECTOR_SLIDE_MS, VIEW_SETTLE_MS] {
+            assert_eq!(rail_motion_ms(lasts, false), lasts);
+            let (at, moving) = transition(0., 1., 1., rail_motion_ms(lasts, false), rail_ease);
+            assert!(moving && at > 0. && at < 1.);
+            assert_eq!(
+                transition(0., 1., 0., rail_motion_ms(lasts, true), rail_ease),
+                (1., false)
+            );
+        }
     }
 
     #[test]
