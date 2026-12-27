@@ -33,7 +33,6 @@ mod settings;
 mod sftp;
 mod source_control;
 mod support;
-mod tmux;
 mod vault;
 mod web_page;
 mod workloads;
@@ -61,7 +60,6 @@ const FEATURES: &[(&str, fn())] = &[
     ("settings", settings::main),
     ("sftp", sftp::main),
     ("source_control", source_control::main),
-    ("tmux", tmux::main),
     ("vault", vault::main),
     ("web_page", web_page::main),
     ("workloads", workloads::main),

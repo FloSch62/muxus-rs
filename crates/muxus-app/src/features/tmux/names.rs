@@ -209,8 +209,3 @@ pub fn waiting(environment: &TmuxEnvironment) -> usize {
         })
         .count()
 }
-
-/// One pane of a session (`rexTerminalById`).
-pub fn terminal_by_id<'a>(session: &'a TmuxSession, id: &str) -> Option<&'a TmuxPane> {
-    session.terminals().find(|pane| pane.id == id)
-}
