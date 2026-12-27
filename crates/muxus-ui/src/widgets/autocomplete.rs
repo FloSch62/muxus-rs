@@ -22,6 +22,10 @@
 //! 6px × 16px, at most 40% of the window tall; "Loading…" or "No options"
 //! stand in for an empty list (a `freeSolo` field shows no list then).
 //!
+//! [`Autocomplete::open_on_focus`] is MUI's `openOnFocus` (the list opens when the field
+//! takes the keyboard) and [`Autocomplete::render_option`] its `renderOption` (what an
+//! option shows in place of its label).
+//!
 //! [`Autocomplete::multiple`] holds several values, as chips inside the field before the
 //! input (MUI's `multiple` with small chips): each chip's delete icon removes its value,
 //! Backspace in an empty input removes the last one, a pick empties the input, and the
@@ -305,6 +309,8 @@ type IndexHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub type ClearHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Called with the index of the value a [`Autocomplete::multiple`] field removes.
 pub type RemoveHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// What an option shows in place of its label (`renderOption`).
+pub type OptionRenderer = Rc<dyn Fn(&AutocompleteOption, &Theme) -> AnyElement>;
 
 /// What Backspace does in a [`Autocomplete::multiple`] field (`handleKeyDown`): with nothing
 /// typed it removes the last value, if there is one.
@@ -321,6 +327,8 @@ struct AutocompleteState {
     shown: Vec<SharedString>,
     /// Each shown option's position among the list's children (group labels count).
     rows: Vec<usize>,
+    /// The field had the keyboard when it was last drawn.
+    focused: bool,
     _input: Subscription,
 }
 
@@ -343,6 +351,8 @@ pub struct Autocomplete {
     list_min_width: Option<f32>,
     no_options_text: Option<SharedString>,
     open_when: bool,
+    open_on_focus: bool,
+    render_option: Option<OptionRenderer>,
     on_pick: Option<PickHandler>,
     on_clear: Option<ClearHandler>,
     /// `multiple`: the picked values' labels, shown as chips, and how one goes.
@@ -373,6 +383,8 @@ impl Autocomplete {
             list_min_width: None,
             no_options_text: None,
             open_when: true,
+            open_on_focus: false,
+            render_option: None,
             on_pick: None,
             on_clear: None,
             multiple: None,
@@ -444,6 +456,22 @@ impl Autocomplete {
         self
     }
 
+    /// `openOnFocus`: the list opens when the field takes the keyboard.
+    pub fn open_on_focus(mut self) -> Self {
+        self.open_on_focus = true;
+        self
+    }
+
+    /// `renderOption`: what an option shows in place of its label, inside the option's
+    /// 6px by 16px of padding.
+    pub fn render_option(
+        mut self,
+        render: impl Fn(&AutocompleteOption, &Theme) -> AnyElement + 'static,
+    ) -> Self {
+        self.render_option = Some(Rc::new(render));
+        self
+    }
+
     /// `freeSolo`: any text is a value; no popup button, no "No options".
     pub fn free_solo(mut self) -> Self {
         self.free_solo = true;
@@ -507,6 +535,7 @@ impl RenderOnce for Autocomplete {
                 scroll: ScrollHandle::new(),
                 shown: Vec::new(),
                 rows: Vec::new(),
+                focused: false,
                 _input: subscription,
             }
         });
@@ -518,8 +547,14 @@ impl RenderOnce for Autocomplete {
         // Filter, and keep the highlight in step with what is shown.
         let (unfiltered, auto_highlight) = (self.unfiltered, self.auto_highlight);
         let open_when = self.open_when;
+        let open_on_focus = self.open_on_focus;
         let options = Rc::new(self.options);
         let (shown, model, anchor, scroll) = state.update(cx, |state, _| {
+            // `handleFocus`: taking the keyboard opens the list.
+            if open_on_focus && focused && !state.focused {
+                state.model.open();
+            }
+            state.focused = focused;
             // A controlled `open` that is false closes the list, so Escape reaches the owner.
             if state.model.open && (!focused || !open_when) {
                 state.model.close();
@@ -788,6 +823,7 @@ impl RenderOnce for Autocomplete {
                     model.selected.as_deref() == Some(option.label.as_ref()),
                     &state,
                     &pick,
+                    self.render_option.as_ref(),
                 ));
             }
             state.update(cx, |state, _| state.rows = rows);
@@ -851,6 +887,7 @@ fn option_row(
     selected: bool,
     state: &Entity<AutocompleteState>,
     pick: &IndexHandler,
+    render: Option<&OptionRenderer>,
 ) -> AnyElement {
     let pick = pick.clone();
     let mut item = MenuItem::new(
@@ -861,6 +898,9 @@ fn option_row(
     .highlighted(highlighted)
     .selected(selected)
     .on_click(move |_, window, cx| pick(index, window, cx));
+    if let Some(render) = render {
+        item = item.body(render(option, theme));
+    }
     if let Some(detail) = &option.detail {
         item = item.detail(detail.clone());
     }
