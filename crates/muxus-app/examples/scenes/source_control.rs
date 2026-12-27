@@ -14,7 +14,7 @@
 //! pane has it, without its own header). Other texts in the comparison: `folds` (two
 //! changes far apart, what lies between them folded away), `long` (lines longer than the
 //! view), `scrolled` (the same scrolled sideways, with a selection), `mixed` (lines only
-//! one side has), `hunks` (changes with lines put in between them, lines taken out, and
+//! one side has), `find` (the find bar open over the changed text), `hunks` (changes with lines put in between them, lines taken out, and
 //! a line that differs in the whitespace at its end only); `folds-inline`, `mixed-inline`
 //! and `hunks-inline` show them as one column.
 //! `MUXUS_THEME=dark` for the dark variant.
@@ -484,6 +484,28 @@ pub fn main() {
                             cx,
                         );
                     });
+                    if which == "find" {
+                        // The find bar over the changed text, once the editors are there.
+                        let tab = tab.downgrade();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(400))
+                                .await;
+                            cx.update(|cx| {
+                                let view = tab.upgrade().and_then(|tab| tab.read(cx).view().cloned());
+                                let window = cx.windows().into_iter().next();
+                                if let (Some(view), Some(window)) = (view, window) {
+                                    let _ = window.update(cx, |_, window, cx| {
+                                        view.update(cx, |diff, cx| {
+                                            diff.focus(window, cx);
+                                            diff.open_find(window, cx);
+                                        });
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     if which == "scrolled" {
                         // From the third letter of the second line to the eighth of the
                         // fourth, 150px to the right: once the editors are there.

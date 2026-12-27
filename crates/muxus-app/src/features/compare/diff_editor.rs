@@ -23,18 +23,18 @@ use std::time::Instant;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::ScrollbarHandle as _;
 use muxus_ui::gpui_kit::base::input::{
-    Copy as CopyText, DefinitionProvider, Editor, EditorLineNumberRenderer, EditorState, FoldRange,
-    HighlightStyleResolver, InputEdit, InputEditorStyle, InputEvent, InputHighlighter,
-    InputHighlighterFactory, Position, Rope, RopeExt as _, SelectAll, Spacer, SpacerProvider,
-    TabSize,
+    Copy as CopyText, DefinitionProvider, Editor, EditorLineNumberRenderer, EditorState, Escape,
+    FoldRange, HighlightStyleResolver, Input, InputEdit, InputEditorStyle, InputEvent,
+    InputHighlighter, InputHighlighterFactory, InputState, Position, Rope, RopeExt as _, Search,
+    SelectAll, Spacer, SpacerProvider, TabSize,
 };
 use muxus_ui::gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
+    AnyElement, App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
     DispatchPhase, Edges, Entity, Focusable, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollEvent, ShapedLine,
-    SharedString, Size, Styled, Subscription, Task, TextAlign, TextRun, TextStyle, WeakEntity,
-    Window, canvas, div, fill, point, px, size,
+    SharedString, Size, StatefulInteractiveElement, Styled, Subscription, Task, TextAlign, TextRun,
+    TextStyle, WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use muxus_ui::syntax::{MonacoColors, MonacoTokens};
 use muxus_ui::theme::{ActiveTheme, AppTheme, ThemeId, fonts};
@@ -301,6 +301,36 @@ impl Laid {
 }
 
 /// What an editor's helpers read of the comparison: the line numbers and the rows between
+/// The find bar of a comparison: the text it looks in and its field.
+struct Find {
+    side: usize,
+    field: Entity<InputState>,
+    _events: Subscription,
+}
+
+/// The word an offset of a text stands in or at the end of, by Monaco's default word
+/// separators.
+fn word_at(text: &str, offset: usize) -> Option<&str> {
+    const SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+    let word = |c: char| !c.is_whitespace() && !SEPARATORS.contains(c);
+    let offset = offset.min(text.len());
+    if !text.is_char_boundary(offset) {
+        return None;
+    }
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| word(*c))
+        .last()
+        .map_or(offset, |(at, _)| at);
+    let end = offset
+        + text[offset..]
+            .char_indices()
+            .find(|(_, c)| !word(*c))
+            .map_or(text.len() - offset, |(at, _)| at);
+    (start < end).then(|| &text[start..end])
+}
+
 /// How large an editor's text is with its paddings, and how much of it shows.
 type ScrollRange = (Size<Pixels>, Size<Pixels>);
 
@@ -638,6 +668,8 @@ pub struct DiffEditor {
     /// Everything of a side was selected with the key for it: the whole text then, with the
     /// lines folded away before the first line shown and after the last.
     all_selected: [bool; 2],
+    /// The find bar, while it is open.
+    find: Option<Find>,
     /// How many letters fit in a row of the one column, where long lines go on in the
     /// next row: told by the editor once it is laid out.
     columns: Option<usize>,
@@ -685,6 +717,7 @@ impl DiffEditor {
             bounds: AnchorBounds::default(),
             panes: None,
             all_selected: [false; 2],
+            find: None,
             columns: None,
             filled: None,
             inline: mode == DiffMode::Inline,
@@ -952,14 +985,254 @@ impl DiffEditor {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        if event.keystroke.key == "f7"
-            && !modifiers.control
-            && !modifiers.alt
-            && !modifiers.platform
-        {
-            cx.stop_propagation();
-            self.go_to_change(!modifiers.shift, window, cx);
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
         }
+        match event.keystroke.key.as_str() {
+            "f7" => {
+                cx.stop_propagation();
+                self.go_to_change(!modifiers.shift, window, cx);
+            }
+            // The next match and the one before, with the find bar open or closed.
+            "f3" => {
+                cx.stop_propagation();
+                self.find_step(!modifiers.shift, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    // ---- find ---------------------------------------------------------------------------
+
+    /// The text the find bar looks in: the one it was opened for, else the one with the
+    /// focus, else the changed one.
+    fn find_side(&self, window: &Window, cx: &App) -> usize {
+        let open = self.find.as_ref().map(|find| find.side);
+        open.or(self.focused(window, cx)).unwrap_or(MODIFIED)
+    }
+
+    fn on_search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.open_find(window, cx);
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_some() {
+            cx.stop_propagation();
+            self.close_find(window, cx);
+        }
+    }
+
+    /// Open the find bar over the text with the focus (Monaco's `actions.find`): its field
+    /// starts with what is selected on one line, or with the word the cursor is on.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panes) = &self.panes else {
+            return;
+        };
+        let side = self
+            .focused(window, cx)
+            .unwrap_or_else(|| self.find_side(window, cx));
+        let editor = panes[side].editor.clone();
+        let seed = {
+            let state = editor.read(cx);
+            let selected = state.selected_text().to_string();
+            if selected.is_empty() {
+                let text = state.value();
+                word_at(&text, state.cursor()).map(str::to_owned)
+            } else {
+                (!selected.contains('\n')).then_some(selected)
+            }
+        };
+        if self.find.as_ref().is_some_and(|find| find.side != side) {
+            self.close_find(window, cx);
+        }
+        let field = match &self.find {
+            Some(find) => {
+                if let Some(seed) = &seed {
+                    find.field
+                        .update(cx, |field, cx| field.set_value(seed.clone(), window, cx));
+                }
+                find.field.clone()
+            }
+            None => {
+                let value = seed.unwrap_or_else(|| editor.read(cx).search_session().query.clone());
+                let field = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Find")
+                        .default_value(value)
+                });
+                let events =
+                    cx.subscribe_in(&field, window, |this, _, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::Change => this.find_typed(cx),
+                            InputEvent::PressEnter { shift, .. } => {
+                                this.find_step(!shift, window, cx)
+                            }
+                            InputEvent::Focus | InputEvent::Blur => {}
+                        }
+                    });
+                self.find = Some(Find {
+                    side,
+                    field: field.clone(),
+                    _events: events,
+                });
+                field
+            }
+        };
+        self.find_typed(cx);
+        let focus = field.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        field.update(cx, |field, cx| {
+            let end = field.value().len();
+            field.set_selected_range(0..end, cx);
+        });
+        cx.notify();
+    }
+
+    /// What the field holds is looked for in the text, and the match the search stands on
+    /// is selected, as Monaco selects while one types.
+    fn find_typed(&mut self, cx: &mut Context<Self>) {
+        let (Some(find), Some(panes)) = (&self.find, &self.panes) else {
+            return;
+        };
+        let query = find.field.read(cx).value().to_string();
+        panes[find.side].editor.clone().update(cx, |state, cx| {
+            state.set_search_query(query, true, cx);
+            let matcher = &state.search_session().matcher;
+            let current = matcher
+                .current()
+                .and_then(|at| matcher.matched_ranges().get(at).cloned());
+            if let Some(range) = current {
+                state.set_selected_range(range, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Go to the next match, or to the one before, around the ends (Monaco's
+    /// `nextMatchFindAction` and `previousMatchFindAction`).
+    pub fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panes) = &self.panes else {
+            return;
+        };
+        let side = self.find_side(window, cx);
+        panes[side].editor.clone().update(cx, |state, cx| {
+            if state.search_session().query.is_empty() {
+                return;
+            }
+            let found = if forward {
+                state.next_search_match(cx)
+            } else {
+                state.previous_search_match(cx)
+            };
+            if let Some(range) = found {
+                state.set_selected_range(range, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Close the find bar: the marks of the matches go, the match stays selected and its
+    /// text has the focus again.
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = self.find.take() else {
+            return;
+        };
+        if let Some(panes) = &self.panes {
+            panes[find.side].editor.clone().update(cx, |state, cx| {
+                state.close_search(cx);
+                state.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Whether the find bar is open, and over which text.
+    pub fn find_open(&self) -> Option<usize> {
+        self.find.as_ref().map(|find| find.side)
+    }
+
+    /// The find bar: the field, which match of how many the search stands on, and the
+    /// buttons that go to the one before and the next and that close it.
+    fn find_bar(&self, find: &Find, colors: &MonacoColors, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.panes.as_ref().map_or((0, None), |panes| {
+            let matcher = &panes[find.side].editor.read(cx).search_session().matcher;
+            (matcher.len(), matcher.current())
+        });
+        let label = match count {
+            (total, Some(at)) if total > 0 => format!("{} of {total}", at + 1),
+            _ => "No results".to_owned(),
+        };
+        let ink = colors.quick_input_foreground;
+        let button = |id: &'static str,
+                      name: &'static str,
+                      on: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .size(px(22.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|style| style.bg(alpha(ink, 0.12)))
+                .child(muxus_ui::icon::icon(name, 16., ink))
+                .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+        };
+        div()
+            .id("diff-find")
+            .absolute()
+            .top_0()
+            .right(px(28.))
+            .h(px(33.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded_b(px(4.))
+            .occlude()
+            .bg(colors.quick_input_background)
+            .shadow(vec![muxus_ui::gpui_kit::BoxShadow {
+                color: colors.widget_shadow,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(8.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+            .font_family(fonts::UI)
+            .text_size(px(13.))
+            .text_color(ink)
+            .child(
+                div()
+                    .w(px(200.))
+                    .h(px(25.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(colors.quick_input_border)
+                    .bg(colors.quick_input_field)
+                    .child(div().flex_1().min_w_0().child(Input::new(&find.field))),
+            )
+            .child(div().min_w(px(69.)).text_size(px(12.)).child(label))
+            .child(button(
+                "diff-find-previous",
+                "CodiconArrowUp",
+                |this, window, cx| this.find_step(false, window, cx),
+            ))
+            .child(button(
+                "diff-find-next",
+                "CodiconArrowDown",
+                |this, window, cx| this.find_step(true, window, cx),
+            ))
+            .child(button(
+                "diff-find-close",
+                "CodiconClose",
+                |this, window, cx| this.close_find(window, cx),
+            ))
+            .into_any_element()
     }
 
     // ---- the editors --------------------------------------------------------------------
@@ -2711,6 +2984,12 @@ impl Render for DiffEditor {
                 focused: focused == Some(side),
             }
         };
+        let find_side = self.find.as_ref().map(|find| find.side);
+        let find_bar = Cell::new(
+            self.find
+                .as_ref()
+                .map(|find| self.find_bar(find, &colors, cx)),
+        );
         let pane = |side: usize| {
             let pane = &panes[side];
             let layer = layer_of(side);
@@ -2719,6 +2998,7 @@ impl Render for DiffEditor {
                 colors,
                 font_size: px(look.font_size),
             };
+            let bar = (find_side == Some(side)).then(|| find_bar.take()).flatten();
             div()
                 .relative()
                 .flex_1()
@@ -2732,11 +3012,14 @@ impl Render for DiffEditor {
                 .child(under_layer(layer.clone()))
                 .child(Editor::new(&pane.editor).with_line_number_renderer(numbers))
                 .child(over_layer(layer))
+                .children(bar)
         };
         let frame = frame
             .on_key_down(cx.listener(Self::on_key_down))
             .capture_action(cx.listener(Self::on_copy))
-            .capture_action(cx.listener(Self::on_select_all));
+            .capture_action(cx.listener(Self::on_select_all))
+            .capture_action(cx.listener(Self::on_search))
+            .capture_action(cx.listener(Self::on_escape));
         // One overview ruler stands beside both texts.
         let overview = |original: Option<Frame>| {
             (look.overview > 0.).then(|| {

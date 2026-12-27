@@ -621,3 +621,47 @@ fn f7_goes_from_change_to_change_in_a_comparison(cx: &mut TestAppContext) {
     view.keys("shift-f7");
     assert_eq!(line_of(&mut view, MODIFIED), first);
 }
+
+#[gpui::test]
+fn ctrl_f_finds_a_text_in_a_comparison(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    view.keys(find);
+    // The bar opens over the text with the focus, looking for the word the cursor is on.
+    let open = |view: &mut Opened| view.diff.read_with(&view.cx, |diff, _| diff.find_open());
+    assert_eq!(open(&mut view), Some(MODIFIED));
+    assert_eq!(view.selection(MODIFIED).0, word..word + 6);
+    // What is typed replaces it, and the first match is selected; the case does not count.
+    view.cx.simulate_input("VALUE");
+    view.frame();
+    let text = view.modified.read_with(&view.cx, |state, _| state.value());
+    let matches: Vec<usize> = text.match_indices("value").map(|(at, _)| at).collect();
+    assert!(matches.len() > 3);
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+    // Enter and F3 go on, Shift with them goes back, around the ends.
+    view.keys("enter");
+    assert_eq!(view.selection(MODIFIED).0, matches[1]..matches[1] + 5);
+    view.keys("f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[2]..matches[2] + 5);
+    view.keys("shift-enter");
+    view.keys("shift-f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+    view.keys("shift-enter");
+    let last = matches[matches.len() - 1];
+    assert_eq!(view.selection(MODIFIED).0, last..last + 5);
+    // Escape closes the bar; the match stays selected and the text has the keys again.
+    view.keys("escape");
+    assert_eq!(open(&mut view), None);
+    view.keys("shift-right");
+    assert_eq!(view.selection(MODIFIED).0, last..last + 6);
+    // F3 still goes on with what was looked for.
+    view.keys("f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+}
