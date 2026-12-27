@@ -36,6 +36,9 @@ pub(crate) const ROW_GAP: f32 = 6.;
 const CHEVRON_WIDTH: f32 = TREE_CHEVRON_SLOT - ROW_GAP;
 /// The height the quiet text of a row is held to.
 const DETAIL_LINE: f32 = 18.;
+/// How far a name is cut for the sake of what a program reports, before the report goes
+/// instead (`NAME_FLOOR`).
+const NAME_FLOOR: f32 = 84.;
 
 /// `rowNoteTextSx`: the quiet text of a row, on one line.
 pub(crate) fn row_note(text: impl Into<SharedString>, color: Hsla) -> Label {
@@ -348,31 +351,45 @@ impl SessionSidebar {
         if stale {
             name = name.color(muxus_ui::color::alpha(p.sidebar_ink, 0.72));
         }
+        // Around the name and what a program reports (`rowTextSx`). Too narrow for both,
+        // the row first cuts its name, down to a width that still tells it from its
+        // neighbours; narrower still the report goes, whole, and the name has the row: it
+        // wraps onto a second line, which the box does not show.
+        let mut lead = div()
+            .flex()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .flex_basis(px(NAME_FLOOR))
+            .min_w_0()
+            .h(px(20.))
+            .items_center()
+            .gap(px(ROW_GAP))
+            .child(div().flex_shrink(1.).min_w(px(28.)).child(name));
+        if status_label.is_none() && !detail.is_empty() {
+            lead = lead.child(row_filling_detail(detail.clone(), theme));
+        }
         let mut text = div()
             .flex()
+            .flex_wrap()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(px(ROW_GAP))
             .h(px(20.))
             .overflow_hidden()
-            .child(div().flex_shrink(1.).min_w(px(28.)).child(name));
-        match (&status_label, detail.is_empty()) {
-            (None, false) => text = text.child(row_filling_detail(detail.clone(), theme)),
-            (None, true) => {}
-            (Some(said), _) => {
-                let status = status.as_ref().expect("a label comes with its status");
-                let said = if stale {
-                    self.last_seen(&node.host_key)
-                } else {
-                    said.clone()
-                };
-                text = text.child(div().flex_1().min_w_0()).child(
-                    div()
-                        .flex_none()
-                        .child(row_note(said, status_color(status, theme))),
-                );
-            }
+            .child(lead);
+        if let Some(said) = &status_label {
+            let status = status.as_ref().expect("a label comes with its status");
+            let said = if stale {
+                self.last_seen(&node.host_key)
+            } else {
+                said.clone()
+            };
+            text = text.child(
+                div()
+                    .flex_none()
+                    .child(row_note(said, status_color(status, theme)).no_truncate()),
+            );
         }
 
         let open_node = node.clone();
