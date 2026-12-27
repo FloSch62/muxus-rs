@@ -31,7 +31,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target-cross}"
 
 crates=(
   muxus-core muxus-os muxus-serial muxus-local muxus-telnet muxus-term muxus-import
-  muxus-vnc muxus-webview muxus-store muxus-ssh muxus-rdp muxus-mgmt muxus-session
+  muxus-vnc muxus-webview muxus-store muxus-ssh muxus-rdp muxus-mgmt muxus-rex muxus-session
 )
 packages=()
 for crate in "${crates[@]}"; do
