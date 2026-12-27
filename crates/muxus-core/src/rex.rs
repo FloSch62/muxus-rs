@@ -239,6 +239,15 @@ pub enum RexAction {
 }
 
 impl RexAction {
+    /// Whether the action starts something that outlives the tab that asked for it
+    /// (`STARTS_SESSION` of the routes).
+    pub fn starts_session(&self) -> bool {
+        matches!(
+            self,
+            RexAction::NewSession { .. } | RexAction::NewWindow { .. } | RexAction::Split { .. }
+        )
+    }
+
     /// The action's name as the JSON spells it.
     pub fn name(&self) -> &'static str {
         match self {
