@@ -65,10 +65,6 @@ pub mod layout {
     /// Default SFTP panel width. Deprecated: theme.ts no longer has it (0.18 keeps the
     /// file browser's width with the panel); kept for the code that still reads it here.
     pub const SFTP_PANEL_WIDTH: f32 = 380.;
-    /// Forwarding side panel width. Deprecated: theme.ts no longer has it (the port
-    /// forwarding panel is a panel of the sidebar now); kept for the code that still
-    /// reads it here.
-    pub const FORWARDING_PANEL_WIDTH: f32 = 380.;
 }
 
 /// A sheet's geometry (`sheet` in theme.ts), shared by the sidebar's panel and the panes:
