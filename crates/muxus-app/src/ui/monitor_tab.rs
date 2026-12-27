@@ -19,6 +19,7 @@ use muxus_ui::gpui_kit::{AnyView, AppContext, Context, Entity, Subscription, Win
 
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
+use crate::ui::sidebar_menus::NewOn;
 
 /// The monitors of a window's monitor tabs.
 #[derive(Default)]
@@ -192,8 +193,9 @@ impl AppShell {
                 self.tabs.activate(tab_id);
                 self.tabs_changed(cx);
             }
-            // `openLocalTerminal(undefined, { plain: true })`.
-            HostMonitorEvent::OpenLocalTerminal => self.open_local(None, cx),
+            // `openLocalTerminal(undefined, { plain: true })`: the shell of this computer,
+            // whatever new terminals are set to be.
+            HostMonitorEvent::OpenLocalTerminal => self.open_plain_terminal(&NewOn::Local, cx),
             // `openSessionProfile(profile, row.label, row.color)`.
             HostMonitorEvent::OpenSession {
                 profile,

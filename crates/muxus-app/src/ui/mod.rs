@@ -473,8 +473,9 @@ pub fn run() {
 /// What a further main window opens with (`openHostInNewWindow`, a workspace in a new
 /// window).
 pub enum MainWindowLaunch {
-    /// A session of a tab opened once more in a window of its own: the `session` launch of
-    /// `AppWindowLaunch` (`muxus_app::state::session_actions::session_launch`).
+    /// A session of a tab opened once more in a window of its own, or the session of a listed
+    /// host: the `session` launch of `AppWindowLaunch`
+    /// (`muxus_app::state::session_actions::session_launch`, `managed_host_window_launch`).
     Session {
         profile: Box<muxus_app::model::SessionProfile>,
         title: String,
@@ -489,12 +490,8 @@ pub enum MainWindowLaunch {
         tab: Box<muxus_app::state::tabs::TerminalTab>,
         transfer: Option<(String, String)>,
     },
-    Host(Box<muxus_app::hosts::ManagedHost>),
     /// A saved workspace (`id`), or a new empty one named `name`.
-    Workspace {
-        id: Option<String>,
-        name: String,
-    },
+    Workspace { id: Option<String>, name: String },
     /// Another, empty window (`--new-window`, the launcher's New Window action).
     Blank,
 }
@@ -544,8 +541,7 @@ pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::A
                         name: name.clone(),
                     }
                 }
-                MainWindowLaunch::Host(_)
-                | MainWindowLaunch::Session { .. }
+                MainWindowLaunch::Session { .. }
                 | MainWindowLaunch::Tab { .. }
                 | MainWindowLaunch::Blank => {
                     muxus_app::features::workspaces::WorkspaceInitialSelection::Blank

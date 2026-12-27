@@ -6866,6 +6866,28 @@ mod rex {
         hub
     }
 
+    /// The window's hub, once it has read what is stored, holding what `remember` put in.
+    fn hub_holding(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+        remember: impl FnOnce(&mut muxus_app::features::rex::hosts::RexHosts),
+    ) -> gpui::Entity<muxus_app::features::rex::hub::RexHub> {
+        let hub = window
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
+            .unwrap()
+            .expect("a window on a backend has a hub");
+        wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+            cx.run_until_parked();
+            hub.read_with(cx, |hub, _| hub.loaded())
+        });
+        let mut hosts = muxus_app::features::rex::hosts::RexHosts::default();
+        remember(&mut hosts);
+        let stored = hosts.stored();
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+        cx.run_until_parked();
+        hub
+    }
+
     fn listed_hosts(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
         window
             .update(cx, |shell, _, cx| {
@@ -7126,6 +7148,179 @@ mod rex {
         let kept = kept.expect("the tab");
         assert!(is_rex_tab(&kept));
         assert_eq!(tab_server(&kept), Some(SessionServer::Rex));
+    }
+
+    /// `openLocalTerminal(undefined, { plain: true })` of the host monitor's row of this
+    /// computer: the shell of this computer, though a new terminal here is a session of its
+    /// Rex.
+    #[gpui::test]
+    fn the_host_monitor_opens_an_ordinary_terminal_of_this_computer(cx: &mut TestAppContext) {
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::host_monitor::view::HostMonitorEvent;
+        use muxus_app::features::rex::hosts::{Found, KeptFound};
+        use muxus_app::features::rex::tabs::tab_server;
+        use muxus_app::model::SessionProfile;
+        use muxus_core::rex::SessionServer;
+        use muxus_store::prefs::state::NewTerminalKind;
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        hub_holding(&window, cx, |hosts| {
+            let found = KeptFound {
+                rex: Found::Read(rex_with(&[])),
+                ..KeptFound::default()
+            };
+            hosts.remember(&EnvironmentHost::local(), &found, 1_796_724_000_000);
+        });
+        let front = |shell: &AppShell| {
+            let id = shell.tabs.active_id.clone().expect("a tab in front");
+            shell.tabs.tab(&id).cloned().expect("the tab")
+        };
+        let (kept, monitor) = window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.new_terminals = NewTerminalKind::Rex;
+                shell.open_local(None, cx);
+                let kept = front(shell);
+                shell.open_host_monitor(cx);
+                (kept, front(shell).id)
+            })
+            .unwrap();
+        assert_eq!(tab_server(&kept), Some(SessionServer::Rex));
+        settle(&window, cx);
+        let view = window
+            .update(cx, |shell, _, _| shell.monitor_of(&monitor))
+            .unwrap()
+            .expect("the monitor");
+        view.update(cx, |_, cx| cx.emit(HostMonitorEvent::OpenLocalTerminal));
+        cx.run_until_parked();
+        let opened = window.update(cx, |shell, _, _| front(shell)).unwrap();
+        assert_ne!(opened.id, monitor);
+        assert_ne!(opened.id, kept.id);
+        assert_eq!(tab_server(&opened), None);
+        assert!(
+            matches!(&opened.profile, Some(SessionProfile::Local(local)) if local.environment.is_none()),
+            "{:?}",
+            opened.profile
+        );
+    }
+
+    /// tmux in a WSL distribution (`localShellSession`): where new terminals are tmux
+    /// sessions and tmux was found in the distribution, its row starts a session of that
+    /// tmux through the shell that enters it, "Connect without tmux" is that shell alone,
+    /// and "Open in new window" starts as the row does (`openManagedHostInNewWindow`). A
+    /// host over SSH starts an ordinary session in its new window.
+    #[gpui::test]
+    fn a_distribution_with_tmux_opens_its_sessions_also_in_a_new_window(cx: &mut TestAppContext) {
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::rex::hosts::{Found, KeptFound};
+        use muxus_app::hosts::ManagedHost;
+        use muxus_app::hosts::managed::WslHostEntry;
+        use muxus_app::model::{SessionProfile, SshHostEntry};
+        use muxus_core::api::AppWindowLaunch;
+        use muxus_core::preferences::LocalShellProfileConfig;
+        use muxus_core::tmux::TmuxEnvironment;
+        use muxus_store::prefs::state::NewTerminalKind;
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        hub_holding(&window, cx, |hosts| {
+            let tmux = KeptFound {
+                tmux: Found::Read(TmuxEnvironment {
+                    version: None,
+                    sessions: Vec::new(),
+                    unsupported: None,
+                }),
+                ..KeptFound::default()
+            };
+            hosts.remember(&EnvironmentHost::wsl("Ubuntu"), &tmux, 1_796_724_000_000);
+            let build = EnvironmentHost {
+                key: "ssh:build-01".into(),
+                label: "build-01".into(),
+                profile: Some(muxus_core::protocol::SshProfile::new("build-01")),
+                ..EnvironmentHost::default()
+            };
+            hosts.remember(&build, &tmux, 1_796_724_000_000);
+        });
+        let distribution = |name: &str| {
+            ManagedHost::wsl(WslHostEntry {
+                name: name.into(),
+                launcher: LocalShellProfileConfig {
+                    id: format!("wsl:{name}"),
+                    shell: "wsl.exe".into(),
+                    args: vec!["-d".into(), name.into()],
+                    ..Default::default()
+                },
+                automatic: true,
+                metadata: Default::default(),
+                sort_order: None,
+            })
+        };
+        let (ubuntu, debian) = (distribution("Ubuntu"), distribution("Debian"));
+        let build = ManagedHost::ssh(SshHostEntry {
+            alias: "build-01".into(),
+            aliases: vec!["build-01".into()],
+            file: "/home/test/.ssh/config".into(),
+            resolved: Default::default(),
+            metadata: None,
+            description: None,
+            options: Default::default(),
+        });
+        let written = |profile: Option<&SessionProfile>| serde_json::to_value(profile).unwrap();
+        let (row, plain, other, build_row, windows) = window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.new_terminals = NewTerminalKind::Tmux;
+                let profile_of = |shell: &AppShell, id: String| {
+                    written(shell.tabs.tab(&id).and_then(|tab| tab.profile.as_ref()))
+                };
+                let row = shell.connect_host(&ubuntu, None, cx);
+                let row = profile_of(shell, row);
+                let plain = shell.connect_host_plain(&ubuntu, cx);
+                let plain = profile_of(shell, plain);
+                let other = shell.connect_host(&debian, None, cx);
+                let other = profile_of(shell, other);
+                let build_row = shell.connect_host(&build, None, cx);
+                let build_row = profile_of(shell, build_row);
+                let windows = [&ubuntu, &debian, &build].map(|host| {
+                    let AppWindowLaunch::Session { profile, title, .. } =
+                        shell.host_window_launch(host, cx)
+                    else {
+                        panic!("a session");
+                    };
+                    (written(Some(&profile)), title)
+                });
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                (row, plain, other, build_row, windows)
+            })
+            .unwrap();
+        let shell_of =
+            |name: &str| json!({ "kind": "local", "shell": "wsl.exe", "args": ["-d", name] });
+        let session_in = |name: &str| {
+            json!({
+                "kind": "local", "shell": "wsl.exe", "args": ["-d", name],
+                "environment": { "kind": "tmux", "startNew": true },
+            })
+        };
+        assert_eq!(row, session_in("Ubuntu"));
+        assert_eq!(plain, shell_of("Ubuntu"));
+        // Nothing keeps sessions in Debian.
+        assert_eq!(other, shell_of("Debian"));
+        assert_eq!(
+            build_row,
+            json!({
+                "kind": "ssh", "target": "build-01",
+                "environment": { "kind": "tmux", "startNew": true },
+            })
+        );
+        let [ubuntu_window, debian_window, build_window] = windows;
+        assert_eq!(ubuntu_window, (session_in("Ubuntu"), "Ubuntu".to_owned()));
+        assert_eq!(debian_window, (shell_of("Debian"), "Local".to_owned()));
+        assert_eq!(
+            build_window,
+            (
+                json!({ "kind": "ssh", "target": "build-01" }),
+                "build-01".to_owned()
+            )
+        );
     }
 
     /// A host dropped on a pane, and hosts opened several at once, open what new terminals are

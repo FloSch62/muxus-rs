@@ -137,10 +137,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match launch {
-            crate::ui::MainWindowLaunch::Host(host) => {
-                self.connect_host(&host, None, cx);
-                self.tabs_changed(cx);
-            }
             crate::ui::MainWindowLaunch::Session {
                 profile,
                 title,
