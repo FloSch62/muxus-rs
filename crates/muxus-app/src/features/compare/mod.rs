@@ -10,6 +10,11 @@
 //! - [`open_compare`] from anywhere with the first side; a side still loading
 //!   when another is opened is dropped.
 
+pub mod diff_editor;
+pub mod diff_layout;
+pub mod diff_scroll;
+pub mod monaco_diff;
+pub mod palette;
 pub mod rows;
 pub mod sources;
 pub mod text;

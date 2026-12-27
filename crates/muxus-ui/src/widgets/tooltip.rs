@@ -100,10 +100,22 @@ pub fn follow_anchor<V: 'static>(
 
 /// MUI's gap between control and bubble, arrow included.
 const GAP: f32 = 14.;
+/// How far a bubble stays from the window's edges: the 2px margin MUI's tooltip has
+/// inside the box Popper keeps in the window.
+const WINDOW_MARGIN: f32 = 2.;
 const ARROW_W: f32 = 12.;
 const ARROW_H: f32 = 6.;
 /// Wide enough for any bubble (MUI caps them at 300px), so it can centre itself.
 const SLOT: f32 = 640.;
+
+/// How far a bubble `width` wide that would be centred on `center` moves sideways to stay
+/// `margin` inside a window `window` wide (Popper's `preventOverflow`). Its arrow stays
+/// on the control.
+pub fn window_shift(center: f32, width: f32, window: f32, margin: f32) -> f32 {
+    let left = center - width / 2.;
+    let most = (window - margin - width).max(margin);
+    left.clamp(margin, most) - left
+}
 
 /// A plain text tooltip view.
 pub struct Tooltip {
@@ -281,6 +293,15 @@ impl Render for Tooltip {
                 css(ARROW_INSET),
             )
         });
+        // A bubble centred on a control beside the window's edge moves in from it.
+        let shift = self.anchor.map_or(0., |anchor| {
+            window_shift(
+                f32::from(anchor.center().x),
+                self.bubble_width(window),
+                f32::from(window.viewport_size().width),
+                css(WINDOW_MARGIN),
+            )
+        });
         let theme = cx.theme();
         let bg = theme.components.tooltip_bg;
         let mut bubble = div()
@@ -357,6 +378,12 @@ impl Render for Tooltip {
         let bubble = bubble.child(crate::widgets::occlusion::occluder());
         let Some(anchor) = self.anchor else {
             return div().mt(px(GAP)).child(bubble);
+        };
+        let shifted = matches!(self.placement, Placement::Bottom | Placement::Top) && shift != 0.;
+        let bubble = if shifted {
+            div().relative().left(layout_px(shift)).child(bubble)
+        } else {
+            bubble
         };
         // GPUI puts this view's origin 1px right of and below the pointer.
         let origin = self.pointer + gpui_kit::point(layout_px(1.), layout_px(1.));
@@ -468,6 +495,22 @@ impl Render for Tooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bubble_beside_the_windows_edge_moves_in_from_it() {
+        // Room on both sides: where it is.
+        assert_eq!(window_shift(700., 160., 1420., 2.), 0.);
+        // A button 24px wide at the right edge: the bubble ends 2px from the edge.
+        assert_eq!(
+            window_shift(1349., 159., 1420., 2.),
+            1418. - 159. - (1349. - 79.5)
+        );
+        assert_eq!(window_shift(1397., 200., 1420., 2.), -79.);
+        // And at the left edge it starts 2px in.
+        assert_eq!(window_shift(20., 100., 1420., 2.), 32.);
+        // A window narrower than the bubble: from its left edge.
+        assert_eq!(window_shift(50., 200., 120., 2.), 52.);
+    }
 
     #[test]
     fn the_arrow_of_a_start_bubble_points_at_the_controls_middle_within_the_bubble() {

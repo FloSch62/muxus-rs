@@ -13,6 +13,7 @@
 //! feature, the binary lists them.
 
 mod command_buttons;
+mod compare;
 mod editor;
 mod forwarding;
 mod history;
@@ -41,6 +42,7 @@ mod workspaces;
 /// The features, by the name the first argument gives.
 const FEATURES: &[(&str, fn())] = &[
     ("command_buttons", command_buttons::main),
+    ("compare", compare::main),
     ("editor", editor::main),
     ("forwarding", forwarding::main),
     ("history", history::main),

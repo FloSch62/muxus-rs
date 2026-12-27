@@ -7,17 +7,20 @@ use muxus_core::sr_language::{
     SrLanguageId, SrServerState, SrServerStatus, SrVersions,
 };
 use muxus_ui::syntax::{MONARCH_GENERAL_TEXT, MonacoTokens};
+use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::layer::{DIALOG_LAYER, window_layer};
 use muxus_ui::widgets::tooltip::{AnchorBounds, bounds_probe};
 use muxus_ui::widgets::typography::mono;
-use muxus_ui::widgets::{Dialog, DialogWidth, TextField};
+use muxus_ui::widgets::{Autocomplete, AutocompleteOption, Dialog, DialogWidth};
 use serde_json::Value;
 
 use super::*;
 use crate::features::settings::{SettingsSection, SettingsTarget, open_settings_window};
 use crate::features::sr_language::connection::{self, SrLanguageEvent, SrLanguageStore};
 use crate::features::sr_language::goto_path::{self, PathEntry};
-use crate::features::sr_language::providers::{self, SrDocument, TOKENS_DELAY};
+use crate::features::sr_language::providers::{
+    self, STRUCTURE_DELAY, SrDocument, SrStructure, TOKENS_DELAY,
+};
 use crate::features::sr_language::status::{Tone, model_download, release_choices, summarize};
 use crate::features::sr_language::tree;
 
@@ -46,6 +49,9 @@ struct GotoPath {
     /// None while they are read.
     paths: Option<Vec<PathEntry>>,
     problem: Option<String>,
+    /// The text Enter last took as the path to go to (the field's `value`): Enter takes
+    /// the same text once.
+    committed: Option<String>,
     _events: Subscription,
 }
 
@@ -62,6 +68,9 @@ pub(super) struct SrUi {
     tree_open: bool,
     tree: Option<TreeState>,
     goto: Option<GotoPath>,
+    /// The configs srpls gave no folds and no outline for when it was asked: it is asked
+    /// again once their server runs.
+    unanswered: HashSet<String>,
     /// Whether SR configs were checked when the files were last looked at.
     enabled: Option<bool>,
 }
@@ -113,20 +122,72 @@ impl RemoteEditorWorkspace {
         }
         if let Some(language) = wanted {
             let sr = SrDocument::open(doc, language, &document.editor, cx);
-            sr.set_indent(document.tab_size, document.hard_tabs);
             sr.color(&document.editor, styles, Duration::ZERO, cx);
             document.sr = Some(sr);
+            self.sr_structure_load(path, Duration::ZERO, cx);
+        } else {
+            // The folds are the highlighter's again, and there is no outline.
+            document
+                .features
+                .set_server_folds(None, &document.editor, cx);
+            document.outline = None;
         }
     }
 
-    /// The text of an SR config changed: the server hears of it, the cursor goes into a
-    /// block a completion just wrote, and highlighting and the tree follow.
-    pub(super) fn sr_text_changed(
-        &mut self,
-        path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Ask srpls what folds in the config of `path` and what its outline is, `delay` from
+    /// now.
+    fn sr_structure_load(&mut self, path: &str, delay: Duration, cx: &mut Context<Self>) {
+        let Some(sr) = self
+            .documents
+            .get(path)
+            .and_then(|document| document.sr.clone())
+        else {
+            return;
+        };
+        let (this, path) = (cx.weak_entity(), path.to_string());
+        sr.structure(delay, cx, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.sr_structure(&path, answer, cx);
+            });
+        });
+    }
+
+    /// What srpls answered: the config folds by its blocks, as Monaco folds by a folding
+    /// provider's answer and by nothing else.
+    fn sr_structure(&mut self, path: &str, answer: SrStructure, cx: &mut Context<Self>) {
+        let Some(document) = self.documents.get(path) else {
+            return;
+        };
+        if document.sr.is_none() {
+            return;
+        }
+        match answer {
+            SrStructure::Folding(folding) => {
+                if folding.is_none() {
+                    self.sr_ui.unanswered.insert(path.to_string());
+                } else {
+                    self.sr_ui.unanswered.remove(path);
+                }
+                let lines = document.editor.read(cx).text().lines_len();
+                let folds = providers::fold_lines(&folding.unwrap_or(Value::Null), lines);
+                document
+                    .features
+                    .set_server_folds(Some(folds), &document.editor, cx);
+            }
+            SrStructure::Symbols(symbols) => {
+                let outline = providers::symbols(&symbols.unwrap_or(Value::Null));
+                if let Some(document) = self.documents.get_mut(path) {
+                    document.outline = Some(Rc::new(outline));
+                }
+                self.goto_symbol_outline(path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The text of an SR config changed: the server hears of it, and highlighting and the
+    /// tree follow.
+    pub(super) fn sr_text_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get(path) else {
             return;
         };
@@ -134,20 +195,11 @@ impl RemoteEditorWorkspace {
             return;
         };
         let editor = document.editor.clone();
-        sr.set_indent(document.tab_size, document.hard_tabs);
-        let (text, cursor) = {
-            let state = editor.read(cx);
-            (state.text().clone(), state.cursor())
-        };
+        let text = editor.read(cx).text().clone();
         sr.text_changed(&text, cx);
-        if let Some(offset) = sr.snippet_cursor(&text, cursor) {
-            let position = text.offset_to_position(offset);
-            editor.update(cx, |state, cx| {
-                state.set_cursor_position(position, window, cx);
-            });
-        }
         let styles = MonacoTokens::for_theme(cx.theme().app, MONARCH_GENERAL_TEXT);
         sr.color(&editor, styles, TOKENS_DELAY, cx);
+        self.sr_structure_load(path, STRUCTURE_DELAY, cx);
         if self.sr_ui.tree_open {
             self.sr_tree_load(tree::REFRESH, cx);
         }
@@ -173,10 +225,15 @@ impl RemoteEditorWorkspace {
             }
             SrLanguageEvent::Refresh(language) => {
                 let styles = MonacoTokens::for_theme(cx.theme().app, MONARCH_GENERAL_TEXT);
-                for document in self.documents.values() {
+                let mut refreshed = Vec::new();
+                for (path, document) in &self.documents {
                     if let Some(sr) = document.sr.as_ref().filter(|sr| sr.language == *language) {
                         sr.color(&document.editor, styles.clone(), Duration::ZERO, cx);
+                        refreshed.push(path.clone());
                     }
+                }
+                for path in refreshed {
+                    self.sr_structure_load(&path, Duration::ZERO, cx);
                 }
             }
             SrLanguageEvent::State => {
@@ -188,6 +245,25 @@ impl RemoteEditorWorkspace {
                     .is_some_and(|tree| tree.nodes.is_none() || tree.problem.is_some())
                 {
                     self.sr_tree_load(Duration::ZERO, cx);
+                }
+                // So are the folds and the outline of a config that got none.
+                let store = SrLanguageStore::global(cx);
+                let waiting: Vec<String> = self
+                    .sr_ui
+                    .unanswered
+                    .iter()
+                    .filter(|path| {
+                        self.documents
+                            .get(*path)
+                            .and_then(|document| document.sr.as_ref())
+                            .and_then(|sr| store.read(cx).server(sr.language))
+                            .is_some_and(|server| server.status == SrServerStatus::Running)
+                    })
+                    .cloned()
+                    .collect();
+                for path in waiting {
+                    self.sr_ui.unanswered.remove(&path);
+                    self.sr_structure_load(&path, Duration::ZERO, cx);
                 }
                 cx.notify();
             }
@@ -830,14 +906,17 @@ impl RemoteEditorWorkspace {
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
-                        // The first of the paths shown is the one Enter takes.
-                        let first = this.sr_ui.goto.as_ref().and_then(|goto| {
-                            let typed = goto.input.read(cx).value().to_string();
-                            goto_path::matching(goto.paths.as_deref().unwrap_or(&[]), &typed)
-                                .first()
-                                .map(|entry| (*entry).clone())
-                        });
-                        this.sr_goto(first, window, cx);
+                        // Enter on a path of the list picks it there; this is Enter on
+                        // text the list has nothing for, which is gone to as it is typed.
+                        let Some(goto) = &mut this.sr_ui.goto else {
+                            return;
+                        };
+                        let typed = goto.input.read(cx).value().to_string();
+                        if typed.is_empty() || goto.committed.as_deref() == Some(&typed) {
+                            return;
+                        }
+                        goto.committed = Some(typed);
+                        this.sr_goto(None, window, cx);
                     }
                     _ => {}
                 },
@@ -863,6 +942,7 @@ impl RemoteEditorWorkspace {
             input,
             paths: None,
             problem: None,
+            committed: None,
             _events: events,
         });
         cx.notify();
@@ -932,6 +1012,18 @@ impl RemoteEditorWorkspace {
         .detach();
     }
 
+    /// Go to path as it stands, for tests: the paths its list offers for what is typed,
+    /// and what it says is wrong.
+    pub fn sr_goto_state(&self, cx: &App) -> Option<(Vec<String>, Option<String>)> {
+        let goto = self.sr_ui.goto.as_ref()?;
+        let typed = goto.input.read(cx).value().to_string();
+        let paths = goto_path::matching(goto.paths.as_deref().unwrap_or(&[]), &typed)
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        Some((paths, goto.problem.clone()))
+    }
+
     pub(super) fn render_sr_goto(
         &self,
         theme: &Theme,
@@ -941,64 +1033,64 @@ impl RemoteEditorWorkspace {
         let goto = self.sr_ui.goto.as_ref()?;
         let p = theme.palette;
         let typed = goto.input.read(cx).value().to_string();
-        let hover = p.action.hover;
-        let mut options = div()
-            .id("sr-goto-options")
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .font_family(fonts::MONO);
-        match &goto.paths {
-            None => {
-                options = options.child(div().h(px(28.)).px(px(4.)).flex().items_center().child(
-                    CircularProgress::new("sr-goto-loading", 16., p.primary.main),
-                ));
-            }
-            Some(paths) => {
-                for (index, entry) in goto_path::matching(paths, &typed).into_iter().enumerate() {
-                    let picked = entry.clone();
-                    let mut row = div()
-                        .id(ElementId::NamedInteger(
-                            "sr-goto-option".into(),
-                            index as u64,
-                        ))
-                        .h(px(28.))
-                        .flex_none()
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover));
-                    if index == 0 {
-                        row = row.bg(hover);
-                    }
-                    options = options.child(
-                        row.child(div().flex_1().min_w_0().child(mono(
-                            entry.path.clone(),
-                            12.,
-                            18.,
-                            p.text.primary,
-                        )))
-                        .child(
-                            div().ml(px(12.)).opacity(0.6).child(
-                                label((entry.line + 1).to_string())
-                                    .size(12.)
-                                    .color(p.text.primary)
-                                    .no_truncate(),
-                            ),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.sr_goto(Some(picked.clone()), window, cx);
-                            },
-                        )),
-                    );
-                }
-            }
-        }
-        let helper = goto.problem.clone().unwrap_or_else(|| " ".to_string());
+        // The first paths that hold what is typed (`createFilterOptions` with a limit).
+        let options: Vec<AutocompleteOption> =
+            goto_path::matching(goto.paths.as_deref().unwrap_or(&[]), &typed)
+                .into_iter()
+                .map(|entry| {
+                    AutocompleteOption::new(entry.path.clone()).value(entry.line.to_string())
+                })
+                .collect();
+        let picked = cx.entity().downgrade();
+        let field =
+            Autocomplete::new(
+                "sr-goto-autocomplete",
+                &goto.input,
+                FormField::input("sr-goto-path", &goto.input)
+                    .label("Path")
+                    .placeholder(r#"/configure router "Base" interface "system""#)
+                    .error(goto.problem.is_some())
+                    .helper(goto.problem.clone().unwrap_or_else(|| " ".to_string())),
+                options,
+            )
+            .free_solo()
+            .auto_highlight()
+            .open_on_focus()
+            .unfiltered()
+            .loading(goto.paths.is_none())
+            // The path in the editor's type, and the line it is on.
+            .render_option(|option, theme| {
+                let ink = theme.palette.text.primary;
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(mono(
+                        option.label.clone(),
+                        12.,
+                        18.,
+                        ink,
+                    )))
+                    .child(
+                        div().ml(px(12.)).opacity(0.6).child(
+                            label(option.value.parse::<i64>().map_or_else(
+                                |_| option.value.clone(),
+                                |line| (line + 1).to_string(),
+                            ))
+                            .size(12.)
+                            .line_height(18.)
+                            .color(ink)
+                            .no_truncate(),
+                        ),
+                    )
+                    .into_any_element()
+            })
+            .on_pick(move |option, window, cx| {
+                let entry = PathEntry {
+                    line: option.value.parse().unwrap_or(0),
+                    path: option.label.to_string(),
+                };
+                let _ = picked.update(cx, |this, cx| this.sr_goto(Some(entry), window, cx));
+            });
         let dialog = Dialog::new()
             .title("Go to path")
             .max_width(DialogWidth::Sm)
@@ -1023,21 +1115,7 @@ impl RemoteEditorWorkspace {
                             .color(p.text.secondary),
                         ),
                     )
-                    .child(
-                        TextField::new("sr-goto-path", &goto.input)
-                            .label("Path")
-                            .placeholder(r#"/configure router "Base" interface "system""#)
-                            .full_width(),
-                    )
-                    .child(
-                        div().h(px(20.)).mx(px(14.)).mt(px(3.)).child(
-                            label(helper)
-                                .size(12.)
-                                .line_height(20.)
-                                .color(p.error.main),
-                        ),
-                    )
-                    .child(options),
+                    .child(field),
             )
             .action(
                 Button::new("sr-goto-cancel", "Cancel").on_click(cx.listener(

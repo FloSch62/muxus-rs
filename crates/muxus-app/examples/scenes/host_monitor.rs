@@ -11,6 +11,14 @@
 //! and why), `wide` (every column, so the numbers scroll sideways), `empty` (no host
 //! connected), `stats` (the statistics pane of one host, as it stands beside a
 //! terminal).
+//!
+//! And with something open or moved, as a click would leave it: `interval` (the list of
+//! the interval field), `columns` (the Columns menu), `keep` (the list of Keep
+//! connected), `kept` (cache-01 kept: its pin, the count on the button) and
+//! `keep-ticked` (the same with the list open), `row-menu` (the menu under the "…" of
+//! web-01), `row-context` (the same menu where the pointer pressed, at `MUXUS_AT=x,y`),
+//! `wide-scrolled` and `wide-end` (every column, scrolled sideways by 300px and all the
+//! way).
 
 use std::collections::HashMap;
 
@@ -22,7 +30,7 @@ use muxus_app::features::host_monitor::stats_pane::{
     HostStatsPane, HostStatsReadings, HostStatsSource,
 };
 use muxus_app::features::host_monitor::view::{
-    HostMonitorView, MonitorCatalog, MonitorInput, MonitorPrefs,
+    HostMonitorView, MonitorCatalog, MonitorInput, MonitorPrefs, MonitorTab,
 };
 use muxus_core::api::{
     CpuTime, DiskIoStats, DiskStats, HostGpuSample, HostStatsResponse, HostStatsSample,
@@ -33,7 +41,8 @@ use muxus_core::host_monitor::{
 };
 use muxus_core::js::Patch;
 use muxus_ui::gpui_kit::{
-    AnyView, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    AnyView, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, point,
+    px,
 };
 use muxus_ui::theme::{ActiveTheme, sheet};
 
@@ -340,7 +349,16 @@ pub fn main() {
                 let mut prefs = MonitorPrefs::default();
                 let mut kept = HashMap::new();
                 match scene.as_str() {
-                    "wide" => prefs.columns = MONITOR_COLUMNS.to_vec(),
+                    "wide" | "wide-scrolled" | "wide-end" => {
+                        prefs.columns = MONITOR_COLUMNS.to_vec();
+                    }
+                    "kept" | "keep-ticked" => {
+                        prefs.kept_hosts = vec!["ssh:cache-01".into()];
+                        kept.insert(
+                            "ssh:cache-01".to_string(),
+                            KeptHostState::new(KeptHostStatus::Connected),
+                        );
+                    }
                     "notes" => {
                         prefs.kept_hosts = vec![
                             "ssh:db-01".into(),
@@ -377,6 +395,14 @@ pub fn main() {
                     // Not shown as far as the backend goes: the readings are the scene's.
                     visible: false,
                     prefs,
+                    // Every host has the tab its session runs in, as in the reference.
+                    tabs: (0..REMOTE.len())
+                        .map(|index| MonitorTab {
+                            id: format!("tab-{index}"),
+                            conn_id: Some(format!("conn-{index}")),
+                            plain_local: false,
+                        })
+                        .collect(),
                     ..MonitorInput::default()
                 };
                 let view = cx.new(|cx| {
@@ -389,6 +415,20 @@ pub fn main() {
                         view.receive(message, cx);
                     }
                     view.set_live(true, cx);
+                    let web = remote_id(&REMOTE[0]);
+                    match scene.as_str() {
+                        "interval" => view.open_interval_menu(cx),
+                        "columns" => view.open_columns_menu(cx),
+                        "keep" | "keep-ticked" => view.open_keep_connected(window, cx),
+                        "row-menu" => view.open_row_menu(&web, cx),
+                        "row-context" => {
+                            let (x, y) = scene::at().unwrap_or((700., 213.));
+                            view.open_row_menu_at(&web, point(px(x), px(y)), cx);
+                        }
+                        "wide-scrolled" => view.scroll_sideways_to(300., cx),
+                        "wide-end" => view.scroll_sideways_to(f32::MAX, cx),
+                        _ => {}
+                    }
                     view
                 });
                 let pane = Pane {

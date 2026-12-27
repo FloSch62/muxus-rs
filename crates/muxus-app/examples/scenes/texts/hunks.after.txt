@@ -1,0 +1,22 @@
+services:
+  edge:
+    image: traefik:2.14.1
+    labels:
+      tier: front
+    command: --providers.docker --api
+    ports:
+      - "80:80"
+      - "8443:443"
+    environment:
+      REGION: eu-central-1
+    healthcheck:
+      interval: 5s
+      retries: 3
+      timeout: 2s
+  cache:
+    image: redis:7
+    restart: always
+  queue:
+    image: nats:2
+volumes:
+  data: {}

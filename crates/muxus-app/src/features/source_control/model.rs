@@ -14,6 +14,9 @@ use muxus_core::source_control::{
 use muxus_ui::theme::Status;
 use serde::{Deserialize, Serialize};
 
+use super::app_locale;
+use super::relative_time::{self, RelativeUnit};
+
 use crate::model::{ProfileKind, SessionProfile};
 use crate::state::tab_titles::tab_title;
 use crate::state::tabs::{TabStatus, TerminalTab};
@@ -447,34 +450,6 @@ pub fn commit_diff(change: &GitFileChange, hash: &str, parent: Option<&str>) -> 
     }
 }
 
-/// `Intl.RelativeTimeFormat` with `numeric: 'auto'` and `style: 'short'`, in English, for a
-/// time that many units ago.
-fn relative_short(count: u64, unit: RelativeUnit) -> String {
-    use RelativeUnit as Unit;
-    match (count, unit) {
-        (1, Unit::Year) => "last yr.".into(),
-        (1, Unit::Month) => "last mo.".into(),
-        (1, Unit::Week) => "last wk.".into(),
-        (1, Unit::Day) => "yesterday".into(),
-        (count, Unit::Year) => format!("{count} yr. ago"),
-        (count, Unit::Month) => format!("{count} mo. ago"),
-        (count, Unit::Week) => format!("{count} wk. ago"),
-        (count, Unit::Day) => format!("{count} days ago"),
-        (count, Unit::Hour) => format!("{count} hr. ago"),
-        (count, Unit::Minute) => format!("{count} min. ago"),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RelativeUnit {
-    Year,
-    Month,
-    Week,
-    Day,
-    Hour,
-    Minute,
-}
-
 const UNITS: [(RelativeUnit, f64); 6] = [
     (RelativeUnit::Year, 365. * 24. * 3600.),
     (RelativeUnit::Month, 30. * 24. * 3600.),
@@ -484,13 +459,19 @@ const UNITS: [(RelativeUnit, f64); 6] = [
     (RelativeUnit::Minute, 60.),
 ];
 
-/// How long ago a commit was made, as short as it can be said. `seconds` is the commit's
-/// time, `now_ms` the time now in milliseconds, both since the epoch.
+/// How long ago a commit was made, as short as it can be said, in the locale the Electron
+/// app formats in on this system. `seconds` is the commit's time, `now_ms` the time now in
+/// milliseconds, both since the epoch.
 pub fn commit_age(seconds: i64, now_ms: i64) -> String {
+    commit_age_in(app_locale::system(), seconds, now_ms)
+}
+
+/// [`commit_age`] in one of the locales Electron ships.
+pub fn commit_age_in(locale: &str, seconds: i64, now_ms: i64) -> String {
     let elapsed = (now_ms as f64 / 1000. - seconds as f64).max(0.);
     for (unit, size) in UNITS {
         if elapsed >= size {
-            return relative_short((elapsed / size).floor() as u64, unit);
+            return relative_time::ago(locale, (elapsed / size).floor() as u64, unit);
         }
     }
     "now".into()

@@ -355,7 +355,7 @@ impl Render for LogViewerDialog {
             .border_color(p.divider)
             .bg(p.background_default)
             .p(Theme::spacing(1.5))
-            .font_family(fonts::SYSTEM_MONO)
+            .font_family(fonts::system_mono())
             .text_size(px(mono))
             .line_height(px(mono * LOG_LINE_HEIGHT));
         if entries.is_empty() {

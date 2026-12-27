@@ -13,10 +13,17 @@ static faces. This script:
   usWeightClass, so a request for weight 450 matches a real 450 face;
 - merges the JetBrains Mono subsets per weight (400, 500, 700, and the
   400/700 italics the terminal draws SGR italic with);
+- slants every Inter weight into an `-Italic` face (see `slant`): the client ships no italic
+  Inter, and Chromium draws `font-style: italic` with the upright face slanted;
 - converts the Nerd Font symbols to TTF;
 - copies the licenses next to them.
+
+Only the slanted faces, from the Inter files already in assets/fonts:
+
+    uv run --with fonttools python hack/build_fonts.py --slant
 """
 
+import math
 import shutil
 import sys
 import tempfile
@@ -31,6 +38,9 @@ MONO_WEIGHTS = [400, 500, 700]
 # Italic faces the terminal renders SGR 3 with (regular and bold).
 MONO_ITALIC_WEIGHTS = [400, 700]
 SUBSETS = ["latin", "latin-ext", "cyrillic", "cyrillic-ext", "greek", "greek-ext", "vietnamese"]
+# Chromium's synthetic italic: Skia draws each glyph with a text skew of -1/4
+# (`font->setSkewX(-SK_Scalar1 / 4)` in Blink's FontPlatformData), about 14 degrees.
+SLANT = 0.25
 
 
 def pnpm_package(muxus: Path, name: str) -> Path:
@@ -81,15 +91,68 @@ def set_names(font: TTFont, family: str, weight: int, italic: bool = False) -> N
     font["head"].macStyle = 2 if italic else 0
 
 
+def slant(font: TTFont) -> None:
+    """Slant every outline as Chromium's synthetic italic does: x += y / 4 about the glyph's
+    origin on the baseline. Advances, kerning and mark anchors stay as they are, as they do
+    there: the browser lays the upright glyphs out and slants each one where it stands."""
+    glyf = font["glyf"]
+    hmtx = font["hmtx"]
+    for name in font.getGlyphOrder():
+        glyph = glyf[name]
+        if glyph.isComposite():
+            for component in glyph.components:
+                # The parts are slanted themselves: a part's place moves with the slant, and
+                # a part that is scaled or turned is scaled or turned in the slanted frame.
+                if hasattr(component, "x"):
+                    component.x = round(component.x + SLANT * component.y)
+                if hasattr(component, "transform"):
+                    # S^-1 * M * S for row vectors (x, y) * M, with S = [[1, 0], [SLANT, 1]].
+                    (a, b), (c, d) = component.transform
+                    component.transform = [
+                        [a + SLANT * b, b],
+                        [c - SLANT * a + SLANT * d - SLANT * SLANT * b, d - SLANT * b],
+                    ]
+        elif glyph.numberOfContours > 0:
+            glyph.coordinates.transform(((1, 0), (SLANT, 1)))
+            glyph.coordinates.toInt()
+        # The upright face's hints do not hold for the slanted outline.
+        if hasattr(glyph, "program"):
+            glyph.program.fromBytecode(b"")
+    for name in font.getGlyphOrder():
+        glyph = glyf[name]
+        glyph.recalcBounds(glyf)
+        advance, _ = hmtx.metrics[name]
+        hmtx.metrics[name] = (advance, getattr(glyph, "xMin", 0))
+    for table in ("fpgm", "prep", "cvt ", "hdmx", "VDMX", "LTSH"):
+        if table in font:
+            del font[table]
+    font["post"].italicAngle = -math.degrees(math.atan(SLANT))
+    font["hhea"].caretSlopeRise = 1000
+    font["hhea"].caretSlopeRun = round(1000 * SLANT)
+
+
+def slant_inter(out: Path) -> None:
+    for weight in INTER_WEIGHTS:
+        # The same bytes for the same upright face, whenever this runs.
+        font = TTFont(out / f"Inter-{weight}.ttf", recalcTimestamp=False)
+        slant(font)
+        set_names(font, "Inter", weight, italic=True)
+        font.save(out / f"Inter-{weight}-Italic.ttf")
+        print(f"Inter-{weight}-Italic.ttf")
+
+
 def merge(paths, dst: Path) -> None:
     merged = Merger().merge([str(p) for p in paths])
     merged.save(dst)
 
 
 def main() -> None:
-    muxus = Path(sys.argv[1] if len(sys.argv) > 1 else "../muxus").resolve()
     out = Path(__file__).resolve().parent.parent / "assets" / "fonts"
     out.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:] == ["--slant"]:
+        slant_inter(out)
+        return
+    muxus = Path(sys.argv[1] if len(sys.argv) > 1 else "../muxus").resolve()
     inter_pkg = pnpm_package(muxus, "@fontsource-variable/inter")
     mono_pkg = pnpm_package(muxus, "@fontsource/jetbrains-mono")
     nerd_pkg = pnpm_package(muxus, "@azurity/pure-nerd-font")
@@ -115,6 +178,7 @@ def main() -> None:
             set_names(font, "Inter", weight)
             font.save(out / f"Inter-{weight}.ttf")
             print(f"Inter-{weight}.ttf")
+        slant_inter(out)
 
         for weight in MONO_WEIGHTS:
             parts = [

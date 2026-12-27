@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -17,14 +18,15 @@ use muxus_core::api::{EditorFileResponse, EditorFileSaveRequest, EditorFileSaveR
 use muxus_session::ApiError;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::{
-    DiagnosticColors, Editor, EditorState, Input, InputEditorStyle, InputEvent, InputState,
-    Position, RopeExt as _, TabSize,
+    DiagnosticColors, Editor, EditorState, Input, InputEditorStyle, InputEditsEvent, InputEvent,
+    InputState, Position, RopeExt as _, TabSize,
 };
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, AsyncWindowContext, ClickEvent, Context, Edges, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, div, px, relative,
+    AnyElement, App, AppContext, AsyncWindowContext, Bounds, ClickEvent, Context, Edges, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
+    px, relative,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -49,9 +51,11 @@ use super::language::{
     GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, is_sr_language,
     language_for_path, language_label, language_options,
 };
+use super::markers::Severity;
 use super::minimap::{MinimapFrame, SharedMinimap, minimap_layer};
 use super::overlays::{
-    EditorFrame, RULER_WIDTH, char_width, content_left, gutter_layer, under_text_layer,
+    EditorFrame, RULER_WIDTH, box_probe, char_width, content_left, gutter_layer, hint_layer,
+    under_text_layer,
 };
 use super::problem_widget::{WidgetActions, WidgetPlace, render_problem_widget};
 use super::registry::{
@@ -174,10 +178,18 @@ struct Document {
     /// The minimap's hover, drag and drawn lines, and its width as the last frame laid it out.
     minimap: SharedMinimap,
     minimap_room: Rc<Cell<f32>>,
+    /// Where the editor's box was in the window when it was last drawn.
+    text_box: Rc<Cell<Bounds<Pixels>>>,
     /// A later look at a large text after typing pauses.
     analysis: Option<Task<()>>,
     /// The file as its language server knows it, while it is a Nokia SR config.
     sr: Option<Rc<crate::features::sr_language::providers::SrDocument>>,
+    /// The file's outline, when a language server gives one.
+    outline: Option<Rc<Vec<super::outline::Symbol>>>,
+    /// The blocks sticky scroll goes by, as last built.
+    sticky_model: RefCell<Option<structure::StickyModel>>,
+    /// The snippet whose stops the keys walk.
+    snippet: Option<suggesting::SnippetMode>,
     _events: Subscription,
 }
 
@@ -200,6 +212,48 @@ fn with_line_endings(text: &str, crlf: bool) -> String {
     if crlf { lf.replace('\n', "\r\n") } else { lf }
 }
 
+/// Monaco's quick input as it is drawn over the editor: the field, and under it what the
+/// field's text leads to. Nothing under it hears the mouse.
+fn quick_input(
+    colors: &MonacoColors,
+    input: &Entity<InputState>,
+    body: AnyElement,
+) -> impl IntoElement + use<> {
+    div()
+        .w(relative(0.62))
+        .max_w(px(600.))
+        .p(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .rounded(px(6.))
+        .occlude()
+        .bg(colors.quick_input_background)
+        .shadow(vec![muxus_ui::gpui_kit::BoxShadow {
+            color: colors.widget_shadow,
+            offset: muxus_ui::gpui_kit::point(px(0.), px(0.)),
+            blur_radius: px(8.),
+            spread_radius: px(2.),
+            inset: false,
+        }])
+        .font_family(fonts::UI)
+        .text_size(px(13.))
+        .text_color(colors.quick_input_foreground)
+        .child(
+            div()
+                .h(px(26.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .rounded(px(2.))
+                .border_1()
+                .border_color(colors.quick_input_border)
+                .bg(colors.quick_input_field)
+                .child(div().flex_1().min_w_0().child(Input::new(input))),
+        )
+        .child(body)
+}
+
 /// Go to Line, open over the editor (Monaco's quick input).
 struct GotoLine {
     path: String,
@@ -210,7 +264,12 @@ struct GotoLine {
     _events: Subscription,
 }
 
+mod hovering;
+mod suggesting;
+pub use suggesting::SuggestView;
 mod sr;
+mod structure;
+mod symbols;
 
 /// The paddings the editor is given (Monaco's 12px above and below, the gutter's start).
 const EDITOR_PADDING_TOP: f32 = 11.;
@@ -360,6 +419,12 @@ pub struct RemoteEditorWorkspace {
     /// The file the editor last took the keyboard for while in front.
     focused_for: Option<String>,
     goto: Option<GotoLine>,
+    goto_symbol: Option<symbols::GotoSymbol>,
+    /// What the pointer rests on, and the hover telling of it.
+    hovering: hovering::Hovering,
+    /// The suggestions of the file in front.
+    suggesting: suggesting::Suggesting,
+    sticky_ui: structure::StickyUi,
     _closer: Task<()>,
 }
 
@@ -568,6 +633,10 @@ impl RemoteEditorWorkspace {
             loads: HashMap::new(),
             focused_for: None,
             goto: None,
+            goto_symbol: None,
+            hovering: hovering::Hovering::default(),
+            suggesting: suggesting::Suggesting::default(),
+            sticky_ui: structure::StickyUi::default(),
             _closer: closer,
         };
         workspace.sync(window, cx);
@@ -684,6 +753,77 @@ impl RemoteEditorWorkspace {
             .widget()
             .map(|widget| (widget.number, widget.marker.range.start));
         Some((document.features.problem_counts(), widget))
+    }
+
+    /// What marks the text of the file in front: each problem and hint with the bytes its
+    /// squiggle or dots are under, in the order F8 goes (hints, which it skips, last).
+    pub fn problem_marks(&self) -> Vec<(Severity, Range<usize>)> {
+        self.front_document()
+            .map(|document| document.features.marks())
+            .unwrap_or_default()
+    }
+
+    /// What the hover over the text says, line for line: its problems, then what the
+    /// language server told.
+    pub fn hover_lines(&self) -> Option<Vec<String>> {
+        let content = self.hovering.shown()?;
+        let mut lines: Vec<String> = content
+            .markers
+            .iter()
+            .map(|marker| marker.message.to_string())
+            .collect();
+        lines.extend(content.markdown.as_ref().map(ToString::to_string));
+        Some(lines)
+    }
+
+    /// Where bytes of the file in front are drawn in the window, when they are on screen.
+    pub fn text_bounds(&self, range: Range<usize>, cx: &App) -> Option<Bounds<Pixels>> {
+        self.front_document()?
+            .editor
+            .read(cx)
+            .range_to_bounds(&range)
+    }
+
+    fn front_document(&self) -> Option<&Document> {
+        self.documents.get(self.options.active_path.as_ref()?)
+    }
+
+    /// The lines of the file in front that fold, each with the last line it hides.
+    pub fn folds(&self, cx: &App) -> Vec<(usize, usize)> {
+        self.front_document()
+            .map(|document| {
+                let state = document.editor.read(cx);
+                // The editor hides the lines between a candidate's two ends.
+                state
+                    .fold_candidates()
+                    .iter()
+                    .map(|fold| (fold.start_line, fold.end_line - 1))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Fold or unfold the block that starts on `line` of the file in front, as a click on
+    /// its chevron does.
+    pub fn set_folded(&mut self, line: usize, folded: bool, cx: &mut Context<Self>) {
+        if let Some(document) = self.front_document() {
+            document.editor.update(cx, |state, cx| {
+                state.set_folded(line, folded, cx);
+            });
+        }
+    }
+
+    /// The lines of the file in front that folds hide.
+    pub fn hidden_lines(&self, cx: &App) -> Vec<usize> {
+        self.front_document()
+            .map(|document| {
+                let state = document.editor.read(cx);
+                let map = state.display_map();
+                (0..state.text().lines_len())
+                    .filter(|line| map.is_buffer_line_hidden(*line))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The cursor's byte offset in the file in front.
@@ -1004,7 +1144,10 @@ impl RemoteEditorWorkspace {
             state
         });
         let watched = path.to_string();
-        let events = cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
+        let events = cx.subscribe_in(&editor, window, move |this, editor, event, _, cx| {
+            if let InputEvent::Blur = event {
+                this.suggest_blurred(&watched, cx);
+            }
             if let InputEvent::Change = event
                 && let Some(document) = this.documents.get_mut(&watched)
             {
@@ -1012,17 +1155,30 @@ impl RemoteEditorWorkspace {
                 document.dirty = text.as_ref() != document.saved_content;
                 document.conflict = false;
                 this.unsaved_changed(cx);
+                this.hover_dismiss(cx);
                 this.text_changed(&watched, cx);
-                this.sr_text_changed(&watched, window, cx);
+                this.sr_text_changed(&watched, cx);
                 cx.notify();
             }
         });
+        // What changed where: a snippet's stops and the suggestions go by it.
+        let edited = path.to_string();
+        let edits = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &InputEditsEvent, window, cx| {
+                this.suggest_edited(&edited, event, window, cx);
+            },
+        );
+        let events = Subscription::join(events, edits);
         let observed = path.to_string();
-        cx.observe(&editor, move |this, editor, cx| {
+        cx.observe_in(&editor, window, move |this, editor, window, cx| {
             let app = cx.theme().app;
             if let Some(document) = this.documents.get_mut(&observed) {
                 document.features.cursor_moved(&editor, app, cx);
             }
+            this.hover_editor_changed(&observed, cx);
+            this.suggest_look(&observed, window, cx);
             cx.notify();
         })
         .detach();
@@ -1066,15 +1222,34 @@ impl RemoteEditorWorkspace {
             fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons_in(
                 colors.line_number,
             )),
-            // Monaco's squiggles.
+            // Monaco's squiggles. A hint has none: its three dots are drawn over the text
+            // (`overlays::hint_layer`).
             diagnostics: DiagnosticColors {
                 error: colors.error,
                 warning: colors.warning,
-                ..base.diagnostics
+                info: super::palette::WidgetColors::for_theme(app).info,
+                hint: alpha(colors.error, 0.),
             },
             ..base
         };
-        editor.update(cx, |state, _| {
+        let widgets = super::palette::WidgetColors::for_theme(app);
+        editor.update(cx, |state, cx| {
+            // A folded line as Monaco marks it (`foldingHighlight`): tinted across the
+            // editor, with "⋯" after its text that unfolds it.
+            state.set_fold_background(Some(widgets.fold_background), cx);
+            let ink = widgets.fold_placeholder;
+            state.set_fold_placeholder_renderer(
+                Some(Rc::new(move |_| {
+                    div()
+                        .mx(px(2.6))
+                        .font_family(fonts::MONO)
+                        .text_size(px(13.))
+                        .text_color(ink)
+                        .child("\u{22ef}")
+                        .into_any_element()
+                })),
+                cx,
+            );
             state.set_editor_style(style);
             // Monaco: 12px above the first line, line numbers ending 54px in
             // and the text starting 25px after them; the engine keeps 24px
@@ -1121,8 +1296,12 @@ impl RemoteEditorWorkspace {
                     features,
                     minimap: SharedMinimap::default(),
                     minimap_room: Rc::new(Cell::new(0.)),
+                    text_box: Rc::default(),
                     analysis: None,
                     sr: None,
+                    outline: None,
+                    sticky_model: RefCell::new(None),
+                    snippet: None,
                     _events: events,
                 },
             );
@@ -1462,6 +1641,17 @@ impl RemoteEditorWorkspace {
         let modifiers = keystroke.modifiers;
         let primary = modifiers.platform || modifiers.control;
         let key = keystroke.key.as_str();
+        // A key takes the hover away.
+        self.hover_dismiss(cx);
+        if modifiers.control
+            && !modifiers.shift
+            && !modifiers.alt
+            && key == "space"
+            && self.suggest_by_hand(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self
             .options
             .active_path
@@ -1527,6 +1717,16 @@ impl RemoteEditorWorkspace {
             (true, false, false, "g") => {
                 cx.stop_propagation();
                 self.open_goto_line(window, cx);
+            }
+            // `editor.action.quickOutline`.
+            (true, true, false, "o") => {
+                if self.open_goto_symbol_in_front(window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+            (false, false, false, "escape") if self.goto_symbol.is_some() => {
+                cx.stop_propagation();
+                self.close_goto_symbol(true, window, cx);
             }
             (false, true, true, "f") => {
                 cx.stop_propagation();
@@ -1788,6 +1988,17 @@ impl RemoteEditorWorkspace {
     /// next or previous problem opens in Monaco's marker widget, with the cursor on it and
     /// the view centered on it when it was out of sight.
     fn step_marker(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_marker_from(forward, None, window, cx);
+    }
+
+    /// The step of F8 from `from`, or from the cursor.
+    fn step_marker_from(
+        &mut self,
+        forward: bool,
+        from: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.options.active_path.clone() else {
             return;
         };
@@ -1800,7 +2011,7 @@ impl RemoteEditorWorkspace {
         let editor = document.editor.clone();
         let (offset, text) = {
             let state = editor.read(cx);
-            (state.cursor(), state.text().to_string())
+            (from.unwrap_or(state.cursor()), state.text().to_string())
         };
         if document
             .features
@@ -1911,6 +2122,16 @@ impl RemoteEditorWorkspace {
 
     /// Go to Line (Ctrl/Cmd+G, the status bar's position).
     fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_line_show(":".to_string(), window, cx);
+    }
+
+    /// Go to Symbol for the file in front, when it has an outline to go by.
+    fn open_goto_symbol_in_front(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.goto_symbol_show("@".to_string(), false, window, cx)
+    }
+
+    /// Open Go to Line with `value` in its field.
+    fn goto_line_show(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(goto) = &self.goto {
             let focus = goto.input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -1925,11 +2146,14 @@ impl RemoteEditorWorkspace {
         if document.loading || document.error.is_some() || self.options.terminal_shown {
             return;
         }
+        // The quick input is one: what else it was open for ends here.
+        self.goto_symbol = None;
         let scroll_before = document.editor.read(cx).scroll_offset();
+        let caret = value.len();
         let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).default_value(":");
+            let mut state = InputState::new(window, cx).default_value(value);
             // Typing goes after the prefix.
-            state.set_selected_range(1..1, cx);
+            state.set_selected_range(caret..caret, cx);
             state
         });
         let events =
@@ -1937,7 +2161,7 @@ impl RemoteEditorWorkspace {
                 &input,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.preview_goto_line(cx),
+                    InputEvent::Change => this.goto_line_typed(window, cx),
                     InputEvent::PressEnter { .. } => this.close_goto_line(true, window, cx),
                     InputEvent::Blur => this.close_goto_line(false, window, cx),
                     InputEvent::Focus => {}
@@ -1958,6 +2182,19 @@ impl RemoteEditorWorkspace {
         });
         self.preview_goto_line(cx);
         cx.notify();
+    }
+
+    /// What is typed changed: another line to show, or with an "@" in front, where the file
+    /// has an outline, Go to Symbol (Monaco's quick input goes by its prefix).
+    fn goto_line_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(goto) = self.goto.as_ref() else {
+            return;
+        };
+        let value = goto.input.read(cx).value().to_string();
+        if value.starts_with('@') && self.goto_symbol_show(value, true, window, cx) {
+            return;
+        }
+        self.preview_goto_line(cx);
     }
 
     /// Show where the typed position leads: the line highlighted in the middle of the view.
@@ -2028,51 +2265,18 @@ impl RemoteEditorWorkspace {
     fn render_goto_line(&self, theme: &Theme) -> Option<AnyElement> {
         let goto = self.goto.as_ref()?;
         let colors = MonacoColors::for_theme(theme.app);
-        let widget = div()
-            .w(relative(0.62))
-            .max_w(px(600.))
-            .p(px(6.))
+        let row = div()
+            .h(px(22.))
+            .px(px(11.))
             .flex()
-            .flex_col()
-            .gap(px(4.))
-            .rounded(px(6.))
-            .bg(colors.quick_input_background)
-            .shadow(vec![muxus_ui::gpui_kit::BoxShadow {
-                color: colors.widget_shadow,
-                offset: muxus_ui::gpui_kit::point(px(0.), px(0.)),
-                blur_radius: px(8.),
-                spread_radius: px(2.),
-                inset: false,
-            }])
-            .font_family(fonts::UI)
-            .text_size(px(13.))
-            .text_color(colors.quick_input_foreground)
+            .items_center()
+            .rounded(px(3.))
+            .bg(colors.quick_input_focus)
             .child(
-                div()
-                    .h(px(26.))
-                    .px(px(4.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(2.))
-                    .border_1()
-                    .border_color(colors.quick_input_border)
-                    .bg(colors.quick_input_field)
-                    .child(div().flex_1().min_w_0().child(Input::new(&goto.input))),
-            )
-            .child(
-                div()
-                    .h(px(22.))
-                    .px(px(11.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .bg(colors.quick_input_focus)
-                    .child(
-                        label(goto.target.label.clone())
-                            .size(13.)
-                            .line_height(22.)
-                            .color(colors.quick_input_focus_ink),
-                    ),
+                label(goto.target.label.clone())
+                    .size(13.)
+                    .line_height(22.)
+                    .color(colors.quick_input_focus_ink),
             );
         Some(
             div()
@@ -2082,7 +2286,7 @@ impl RemoteEditorWorkspace {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(widget)
+                .child(quick_input(&colors, &goto.input, row.into_any_element()))
                 .into_any_element(),
         )
     }
@@ -2891,7 +3095,7 @@ impl Render for RemoteEditorWorkspace {
                 });
             }
         }
-        let mut root = div()
+        let root = div()
             .id("remote-editor")
             .key_context("RemoteEditor")
             .track_focus(&self.focus)
@@ -2911,6 +3115,7 @@ impl Render for RemoteEditorWorkspace {
             .font_family(fonts::UI)
             .text_color(p.text.primary)
             .child(self.render_strip(&theme, cx));
+        let mut root = Self::suggest_keys(root, cx);
         root = if terminal_shown {
             root.flex_none()
         } else {
@@ -2984,12 +3189,17 @@ impl Render for RemoteEditorWorkspace {
                 let colors = MonacoColors::for_theme(app);
                 let mut overlay = document.features.overlay_data(&document.editor, app, cx);
                 overlay.minimap_room = Some(document.minimap_room.clone());
-                overlay.previewed_line = self
+                overlay.previewed_lines = self
                     .goto
                     .as_ref()
                     .filter(|goto| Some(&goto.path) == active_path.as_ref())
                     .and_then(|goto| goto.target.line)
-                    .map(|line| line - 1);
+                    .map(|line| (line - 1, line - 1))
+                    .or_else(|| {
+                        active_path
+                            .as_ref()
+                            .and_then(|path| self.goto_symbol_lines(path))
+                    });
                 let frame = EditorFrame {
                     padding_top: px(EDITOR_PADDING_TOP),
                     padding_bottom: px(EDITOR_PADDING_BOTTOM),
@@ -3011,6 +3221,18 @@ impl Render for RemoteEditorWorkspace {
                     app,
                 );
                 let problem_widget = self.render_problem_widget(frame, app, window, cx);
+                let hover = self.render_hover(app, cx);
+                let snippet_stops = self.snippet_layer(document, frame, overlay.line_count, app);
+                let suggestions = self.render_suggest(app, window, cx);
+                let sticky = structure::sticky_layer(cx.entity(), frame, app);
+                let hints = hint_layer(
+                    document.editor.clone(),
+                    document.features.hint_starts(),
+                    frame,
+                    overlay.line_count,
+                    document.minimap_room.get() + RULER_WIDTH,
+                    app,
+                );
                 body.child(
                     div()
                         .flex()
@@ -3018,10 +3240,25 @@ impl Render for RemoteEditorWorkspace {
                         .min_h_0()
                         .child(
                             div()
+                                .id("remote-editor-text")
                                 .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _, cx| {
+                                        this.hover_pointer(event.position, cx);
+                                    },
+                                ))
+                                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                    if !*over {
+                                        this.hover_left(cx);
+                                    }
+                                }))
+                                // A click in the text closes the suggestions.
+                                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                    this.suggest_cancel(false, cx);
+                                }))
                                 .bg(colors.background)
                                 .font_family(fonts::MONO)
                                 .text_size(px(13.))
@@ -3029,17 +3266,25 @@ impl Render for RemoteEditorWorkspace {
                                 .text_color(colors.foreground)
                                 // Under the text: the current line's box and the overview ruler;
                                 // over the gutter: the line box's gutter part.
+                                .child(box_probe(document.text_box.clone()))
                                 .child(under_text_layer(
                                     document.editor.clone(),
                                     overlay.clone(),
                                     frame,
                                     app,
                                 ))
+                                .children(snippet_stops)
                                 .child(Editor::new(&document.editor))
-                                .child(minimap)
                                 .child(gutter_layer(document.editor.clone(), overlay, frame, app))
+                                .child(hints)
                                 .children(problem_widget)
-                                .children(self.render_goto_line(&theme)),
+                                // Over the text and under the minimap, as Monaco stacks them.
+                                .child(sticky)
+                                .child(minimap)
+                                .children(hover)
+                                .children(self.render_goto_line(&theme))
+                                .children(self.render_goto_symbol(&theme, cx))
+                                .children(suggestions),
                         )
                         .children(sr_tree),
                 )

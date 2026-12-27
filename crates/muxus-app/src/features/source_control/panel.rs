@@ -776,7 +776,7 @@ impl SourceControlPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family(fonts::SYSTEM_MONO)
+                            .font_family(fonts::system_mono())
                             .text_size(px(theme.typography.caption.size))
                             .line_height(px(theme.typography.caption.line_height))
                             .text_color(p.text.secondary)

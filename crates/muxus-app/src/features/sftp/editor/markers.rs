@@ -76,16 +76,38 @@ impl From<Problem> for Marker {
     }
 }
 
-/// The markers in the order the navigation visits them: errors before warnings
+/// The markers in the order the navigation visits them: the worse severity first
 /// (`problems.sortOrder` is not `position` in the standalone editor), then by position.
+/// Hints come last, after everything the navigation visits.
 pub fn sort_markers(markers: &mut [Marker]) {
-    markers.sort_by_key(|marker| {
-        (
-            marker.severity != Severity::Error,
-            marker.range.start,
-            marker.range.end,
-        )
-    });
+    markers.sort_by_key(|marker| (marker.severity.rank(), marker.range.start, marker.range.end));
+}
+
+/// The markers F8 walks and the problem widget counts (`MarkerList` reads errors, warnings
+/// and infos): all of `markers` (sorted with [`sort_markers`]) before its hints.
+pub fn problems(markers: &[Marker]) -> &[Marker] {
+    let end = markers
+        .iter()
+        .position(|marker| !marker.severity.is_problem())
+        .unwrap_or(markers.len());
+    &markers[..end]
+}
+
+/// Where a marker is drawn (`_createDecorationRange` of `markerDecorationsService.ts`): a
+/// hint only under its first two columns and never past its line, making room for its three
+/// dots; the others where they are.
+pub fn decoration_range(marker: &Marker, text: &str) -> Range<usize> {
+    if marker.severity != Severity::Hint {
+        return marker.range.clone();
+    }
+    let start = marker.range.start.min(text.len());
+    let end: usize = text[start..]
+        .chars()
+        .take(2)
+        .take_while(|c| !matches!(c, '\n' | '\r'))
+        .map(char::len_utf8)
+        .sum();
+    start..start + end
 }
 
 /// The navigation over a file's markers (`MarkerList` for one resource).
@@ -212,6 +234,50 @@ mod tests {
         ]);
         let starts: Vec<usize> = markers.iter().map(|m| m.range.start).collect();
         assert_eq!(starts, vec![10, 30, 5]);
+    }
+
+    #[test]
+    fn the_worse_goes_first_and_hints_are_not_visited() {
+        let markers = sorted(vec![
+            marker(1..2, Severity::Hint),
+            marker(3..4, Severity::Info),
+            marker(30..31, Severity::Error),
+            marker(5..6, Severity::Warning),
+            marker(0..1, Severity::Info),
+        ]);
+        let order: Vec<(usize, Severity)> = markers
+            .iter()
+            .map(|m| (m.range.start, m.severity))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (30, Severity::Error),
+                (5, Severity::Warning),
+                (0, Severity::Info),
+                (3, Severity::Info),
+                (1, Severity::Hint),
+            ]
+        );
+        // F8 walks everything but the hints.
+        assert_eq!(problems(&markers).len(), 4);
+        assert!(problems(&markers).iter().all(|m| m.severity.is_problem()));
+        assert!(problems(&[marker(1..2, Severity::Hint)]).is_empty());
+    }
+
+    #[test]
+    fn a_hint_is_drawn_under_two_columns_of_its_line() {
+        let text = "ab\ncdef\nü€x\n";
+        let hint = |range: Range<usize>| marker(range, Severity::Hint);
+        // Two columns of a longer range, never past the line's end.
+        assert_eq!(decoration_range(&hint(3..7), text), 3..5);
+        assert_eq!(decoration_range(&hint(6..8), text), 6..7);
+        assert_eq!(decoration_range(&hint(1..6), text), 1..2);
+        assert_eq!(decoration_range(&hint(2..6), text), 2..2);
+        // Columns are characters: "ü" is two bytes, "€" three.
+        assert_eq!(decoration_range(&hint(8..14), text), 8..13);
+        // The others are drawn where they are.
+        assert_eq!(decoration_range(&marker(3..7, Severity::Info), text), 3..7);
     }
 
     #[test]

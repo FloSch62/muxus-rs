@@ -42,11 +42,11 @@ chmod 0644 "$DOC/copyright"
 #                       renderer along, so a window opens on every machine
 #   libwayland-client0, libwayland-egl1
 #                       loaded on a Wayland session
-#   fonts-dejavu-core   DejaVu Sans Mono is the monospace font of the window's own texts, and
-#                       DejaVu Sans one of the fonts GPUI falls back to: with none of those
-#                       installed the program stops when it starts
 #   xdg-utils           opens files and links, and registers Muxus for ssh:// and telnet://
 # libvulkan1 is recommended: the renderer of choice where a Vulkan driver is installed.
+# fonts-dejavu-core is recommended: the program carries its fonts and starts without any of
+# the system's, and draws CSS `monospace` texts and the signs its own fonts lack with DejaVu
+# where that is installed, as Chromium does on a Debian desktop.
 DEPENDS="libc6, libgcc-s1, libstdc++6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, zlib1g"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     SHLIBS="$(mktemp -d)"
@@ -57,7 +57,7 @@ if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     fi
     rm -rf "$SHLIBS"
 fi
-DEPENDS="$DEPENDS, libegl1, libwayland-client0, libwayland-egl1, fonts-dejavu-core, xdg-utils"
+DEPENDS="$DEPENDS, libegl1, libwayland-client0, libwayland-egl1, xdg-utils"
 # Built with the `webview` feature, `muxus --web-window` shows saved web pages with WebKitGTK
 # 4.1 (its library and helper processes), which dpkg-shlibdeps names where the library is
 # installed: on the machine that built the binary.
@@ -76,7 +76,7 @@ Architecture: $DEB_ARCH
 Maintainer: Florian Schwarz <schwarz.flori.88@gmail.com>
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPENDS
-Recommends: libvulkan1
+Recommends: libvulkan1, fonts-dejavu-core
 Section: net
 Priority: optional
 Homepage: https://github.com/FloSch62/muxus

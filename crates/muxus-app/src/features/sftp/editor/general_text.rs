@@ -362,8 +362,10 @@ impl GeneralTextHighlighter {
     }
 }
 
-/// Monaco's indentation folding (no language folds General Text otherwise): a line folds the
-/// lines after it that are indented deeper, up to the last of them.
+/// Monaco's indentation folding (`computeRanges` of `indentRangeProvider.ts`, for a
+/// language that is not off-side; no language folds General Text otherwise): a line folds
+/// the lines after it up to the next that is indented no deeper, the blank ones before
+/// that one included. Each fold is its first line and the last line it hides.
 pub fn indentation_folds(lines: &[String], tab_size: usize) -> Vec<(usize, usize)> {
     let indent = |line: &str| -> Option<usize> {
         let mut width = 0;
@@ -376,22 +378,28 @@ pub fn indentation_folds(lines: &[String], tab_size: usize) -> Vec<(usize, usize
         }
         None
     };
-    let indents: Vec<Option<usize>> = lines.iter().map(|line| indent(line)).collect();
+    // From the last line up: the open blocks, each with its indentation and the line the
+    // block above it ends before. The first never closes (Monaco's indent of -1).
+    let mut open: Vec<(Option<usize>, usize)> = vec![(None, lines.len())];
     let mut folds = Vec::new();
-    for (start, level) in indents.iter().enumerate() {
-        let Some(level) = *level else { continue };
-        let mut end = None;
-        for (line, deeper) in indents.iter().enumerate().skip(start + 1) {
-            match deeper {
-                None => continue,
-                Some(deeper) if *deeper > level => end = Some(line),
-                Some(_) => break,
+    for (line, text) in lines.iter().enumerate().rev() {
+        let Some(level) = indent(text) else { continue };
+        let level = Some(level);
+        if open.last().is_some_and(|(indent, _)| *indent > level) {
+            while open.last().is_some_and(|(indent, _)| *indent > level) {
+                open.pop();
+            }
+            let end = open.last().map_or(lines.len(), |(_, above)| *above) - 1;
+            if end > line {
+                folds.push((line, end));
             }
         }
-        if let Some(end) = end {
-            folds.push((start, end));
+        match open.last_mut() {
+            Some((indent, above)) if *indent == level => *above = line,
+            _ => open.push((level, line)),
         }
     }
+    folds.reverse();
     folds
 }
 
@@ -486,12 +494,18 @@ impl InputHighlighter for GeneralTextHighlighter {
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        // The Nokia SR grammars leave folding to srpls: Monaco asks their folding provider
+        // and nobody else, so a config its server does not know has no folds.
+        if self.language != GENERAL_TEXT_LANGUAGE_ID {
+            return Vec::new();
+        }
         let lines: Vec<String> = (0..self.starts.len())
             .map(|line| line_text(&self.text, &self.starts, line))
             .collect();
+        // The editor hides the lines between a range's two ends.
         indentation_folds(&lines, 2)
             .into_iter()
-            .map(|(start, end)| FoldRange::new(start, end))
+            .map(|(start, end)| FoldRange::new(start, end + 1))
             .collect()
     }
 }
@@ -672,12 +686,30 @@ mod tests {
         );
     }
 
+    /// What Monaco's `computeRanges` answers for the same lines (run under Node).
     #[test]
     fn folds_deeper_indented_lines() {
-        let lines: Vec<String> = ["a", "  b", "", "  c", "d", "  e"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(indentation_folds(&lines, 2), vec![(0, 3), (4, 5)]);
+        let folds = |lines: &[&str]| {
+            let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+            indentation_folds(&lines, 2)
+        };
+        assert_eq!(
+            folds(&["a", "  b", "", "  c", "d", "  e"]),
+            [(0, 3), (4, 5)]
+        );
+        // The blank lines before the next line at the block's own depth fold with it.
+        assert_eq!(
+            folds(&["a", "  b", "  c", "", "d", "  e", "", ""]),
+            [(0, 3), (4, 7)]
+        );
+        assert_eq!(
+            folds(&["a", "  b", "    c", "  d", "", "e"]),
+            [(0, 4), (1, 2)]
+        );
+        // A tab reaches the next tab stop.
+        assert_eq!(folds(&["a", "\tb", "  c", "d"]), [(0, 2)]);
+        assert_eq!(folds(&["  a", "b", "  c"]), [(1, 2)]);
+        assert_eq!(folds(&["a", "", "  b", "c"]), [(0, 2)]);
+        assert_eq!(folds(&["a", "b", ""]), Vec::<(usize, usize)>::new());
     }
 }
