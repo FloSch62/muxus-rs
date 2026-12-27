@@ -758,6 +758,16 @@ impl AppShell {
             .map(|pane| pane.panel.clone())
     }
 
+    /// The restore of a layout under which a tool pane dialed the connection it holds.
+    #[cfg(test)]
+    pub(crate) fn tool_lease_restore(&self, tab_id: &str) -> Option<u32> {
+        self.canvas
+            .tools
+            .leases
+            .get(tab_id)
+            .map(|lease| lease.restore)
+    }
+
     /// The file browser of a files pane, once it has files to show.
     #[cfg(test)]
     pub(crate) fn files_pane(&self, tab_id: &str) -> Option<Entity<SftpPanel>> {

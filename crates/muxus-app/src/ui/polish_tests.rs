@@ -1,5 +1,7 @@
 //! Open ends of the window, closed one by one beside the client: what the wheel does over a
-//! row of tabs, and where the keyboard is in a tab that shows files.
+//! row of tabs, where the keyboard is in a tab that shows files, and what a workspace that
+//! is opened over tabs of its own ids does to the connection of a tool pane and to the view
+//! of a remote desktop.
 
 // The fixture of the window's tests (`ui/arrangement_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -8,6 +10,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{TestAppContext, WindowHandle};
 use muxus_app::data_source::BackendSource;
@@ -17,7 +20,7 @@ use muxus_ui::gpui_kit::{
     Bounds, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, VisualTestContext,
     point, px, size,
 };
-use support::{Fixture, allow_backend_threads};
+use support::{Fixture, allow_backend_threads, wait_until};
 
 use super::shell::AppShell;
 
@@ -283,4 +286,255 @@ fn a_tab_that_shows_files_has_the_keyboard_in_their_list(cx: &mut TestAppContext
         .unwrap();
     frames(&window, cx);
     assert!(!in_list(cx));
+}
+
+/// A window of 1200 by 800 whose workspace runtime has read what is stored: it saves what the
+/// window shows from then on.
+fn saving_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+    let window = main_window(fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    wait_until(cx, Duration::from_secs(20), "the workspaces", |cx| {
+        window
+            .update(cx, |shell, _, cx| {
+                let workspaces = shell.workspaces.as_ref().expect("a workspace runtime");
+                workspaces.read(cx).state().ready
+            })
+            .unwrap()
+    });
+    window
+}
+
+/// The workspace the window saves by itself is copied, which leaves the copy open with the
+/// same tabs, and then opened again: every tab it brings has the id of one that is open
+/// (`key={`${restoreCount}:${tab.id}`}` of `PaneCanvas.tsx`).
+fn open_the_workspace_over_its_copy(
+    fx: &Fixture,
+    window: &WindowHandle<AppShell>,
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::features::workspaces::model::SAVE_DELAY;
+
+    let workspaces = window
+        .update(cx, |shell, _, _| shell.workspaces.clone())
+        .unwrap()
+        .expect("a workspace runtime");
+    frames(window, cx);
+    wait_until(cx, Duration::from_secs(5), "the saved workspace", |cx| {
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        fx.runtime
+            .block_on(fx.backend.latest_workspace())
+            .unwrap()
+            .is_some()
+    });
+    workspaces.update(cx, |workspaces, cx| workspaces.save_as("Lab", cx).detach());
+    let open = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| workspaces.state().active_name.clone())
+    };
+    wait_until(cx, Duration::from_secs(20), "the copy", |cx| {
+        open(cx) == "Lab"
+    });
+    let other = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| {
+            let mut saved = workspaces.state().workspaces.iter();
+            saved.find(|workspace| workspace.name != "Lab").cloned()
+        })
+    };
+    wait_until(cx, Duration::from_secs(20), "the saved workspaces", |cx| {
+        other(cx).is_some()
+    });
+    let first = other(cx).expect("the first workspace");
+    let restores = window
+        .update(cx, |shell, _, _| shell.tabs.restore_count)
+        .unwrap();
+    workspaces.update(cx, |workspaces, cx| workspaces.open(&first.id, cx).detach());
+    wait_until(cx, Duration::from_secs(20), "the workspace", |cx| {
+        open(cx) == first.name
+    });
+    frames(window, cx);
+    let restored = window
+        .update(cx, |shell, _, _| shell.tabs.restore_count)
+        .unwrap();
+    assert_ne!(restored, restores, "the workspace took the tabs' place");
+}
+
+/// Let the window work, answering what a dial asks (the host's key, the password), until
+/// `done` says so.
+fn answer_until(
+    window: &WindowHandle<AppShell>,
+    what: &str,
+    cx: &mut TestAppContext,
+    mut done: impl FnMut(&AppShell) -> bool,
+) {
+    use muxus_core::protocol::AuthPromptResponse;
+
+    use crate::ui::prompts::{PromptAnswer, SessionPrompt};
+
+    wait_until(cx, Duration::from_secs(30), what, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                window.refresh();
+                let answer = match shell.prompts.first().map(|(_, prompt)| prompt) {
+                    Some(SessionPrompt::HostKey(_)) => Some(PromptAnswer::HostKey(true)),
+                    Some(SessionPrompt::Auth(_)) => {
+                        Some(PromptAnswer::Auth(Some(AuthPromptResponse {
+                            answers: vec!["pw".into()],
+                            ..AuthPromptResponse::default()
+                        })))
+                    }
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    shell.sync_prompt_dialog(window, cx);
+                    if let Some((dialog, _)) = shell.prompt_dialog.as_ref() {
+                        dialog.clone().update(cx, |_, cx| cx.emit(answer));
+                    }
+                }
+                done(shell)
+            })
+            .unwrap()
+    });
+}
+
+/// A tool pane of another computer holds a connection of its own. A workspace that is opened
+/// takes the place of the window's tabs, and the pane of a tab it brings dials for itself,
+/// whatever id the tab has: what the pane before held is let go with it, as the question
+/// before the workspace opened said it would. The window had kept the connection of the tab
+/// before under the id, and the restored pane waited for one nobody made.
+#[gpui::test]
+fn a_workspace_opened_over_a_tool_pane_of_its_ids_lets_its_connection_go_and_dials_anew(
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::state::pane_actions;
+    use muxus_app::state::tabs::TabStatus;
+    use muxus_app::state::workspace_layout::PaneTool;
+
+    let fx = Fixture::start(|_| {});
+    let window = saving_window(&fx, cx);
+    let target = format!("tester@127.0.0.1:{}", fx.server.port());
+    let tool = window
+        .update(cx, |shell, _, cx| {
+            let tool = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::ssh_profile(&target),
+                PaneTool::Files,
+                &target,
+                None,
+                None,
+                None,
+            )
+            .expect("the tool's tab");
+            shell.tabs_changed(cx);
+            tool
+        })
+        .unwrap();
+    let connection = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tool).expect("the tool's tab");
+                (tab.status == TabStatus::Connected)
+                    .then(|| tab.conn_id.clone())
+                    .flatten()
+            })
+            .unwrap()
+    };
+    answer_until(&window, "the pane's connection", cx, |shell| {
+        shell.tabs.tab(&tool).unwrap().status == TabStatus::Connected
+    });
+    let before = connection(cx).expect("the pane's connection");
+    let held = || -> Vec<String> {
+        fx.runtime
+            .block_on(fx.backend.connections_list())
+            .unwrap()
+            .connections
+            .into_iter()
+            .map(|connection| connection.id)
+            .collect()
+    };
+    assert!(held().contains(&before));
+    // What the pane holds was dialed under the layout the window started with.
+    let dialed_under = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                (shell.tool_lease_restore(&tool), shell.tabs.restore_count)
+            })
+            .unwrap()
+    };
+    let (first, started_with) = dialed_under(cx);
+    assert_eq!(first, Some(started_with));
+
+    open_the_workspace_over_its_copy(&fx, &window, cx);
+    let (second, restored) = dialed_under(cx);
+    assert_ne!(restored, started_with);
+    assert_eq!(
+        second,
+        Some(restored),
+        "the pane of the restored tab dialed for itself"
+    );
+    // And it is connected: the server may give it the connection of the pane before, which
+    // was let go a moment ago, or a new one.
+    answer_until(&window, "the restored pane's connection", cx, |shell| {
+        let tab = shell
+            .tabs
+            .tab(&tool)
+            .expect("the tab is the workspace's too");
+        tab.status == TabStatus::Connected && tab.conn_id.is_some()
+    });
+    let after = connection(cx).expect("the restored pane's connection");
+    assert!(held().contains(&after));
+}
+
+/// The same for the view of a remote desktop: the tab a workspace brings gets a view of its
+/// own, and the one of the tab before, which had the same id, is gone with its session.
+#[gpui::test]
+fn a_workspace_opened_over_a_remote_desktop_of_its_ids_starts_its_view_over(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::start(|_| {});
+    let window = saving_window(&fx, cx);
+    // Nothing listens there: the view is all that is looked at.
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let desktop = window
+        .update(cx, |shell, _, cx| {
+            let profile = serde_json::from_value(serde_json::json!({
+                "kind": "vnc",
+                "host": "127.0.0.1",
+                "port": free,
+            }))
+            .expect("a VNC profile");
+            let desktop = shell.tabs.open(profile, "lab");
+            shell.tabs_changed(cx);
+            desktop
+        })
+        .unwrap();
+    frames(&window, cx);
+    let view = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let view = shell.session_views.get(&desktop)?;
+                Some(view.any_view().entity_id())
+            })
+            .unwrap()
+    };
+    let before = view(cx).expect("the view of the tab");
+    // Restored tabs of other computers wait for a key here, so that nothing is dialed again.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.prefs.auto_reconnect_remote = false;
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+
+    open_the_workspace_over_its_copy(&fx, &window, cx);
+    let after = view(cx).expect("the view of the restored tab");
+    assert_ne!(
+        after, before,
+        "the view of the tab before is not the restored tab's"
+    );
 }
