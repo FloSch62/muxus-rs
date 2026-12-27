@@ -485,7 +485,7 @@ fn show_tab_groups(shell: &mut AppShell, cx: &mut Context<AppShell>) {
 }
 
 /// What reading build-01 leaves among the hosts that keep sessions (`RexHostRecord`): its
-/// tmux, with a session of two terminals and one of one.
+/// tmux, with a session of two terminals and one of one, read five minutes ago.
 pub(crate) fn demo_kept_host() -> Option<muxus_app::features::tmux::records::TmuxHostRecord> {
     let pane = |id: &str| serde_json::json!({ "id": id, "label": "bash", "process": "bash" });
     let session = |id: &str, label: &str, panes: &[&str]| {
@@ -507,7 +507,7 @@ pub(crate) fn demo_kept_host() -> Option<muxus_app::features::tmux::records::Tmu
         "running": false,
         "servers": ["tmux"],
         "sessions": [session("$0", "deploy", &["%0", "%1"]), session("$1", "logs", &["%5"])],
-        "seenAt": 0,
+        "seenAt": crate::ui::sidebar::now_ms() - 5 * 60_000,
         "profile": { "kind": "ssh", "target": "build-01" },
     }))
     .ok()
