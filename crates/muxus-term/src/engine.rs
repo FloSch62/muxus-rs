@@ -687,6 +687,13 @@ impl Core {
             if cols > old_cols {
                 let shown = rest.len().min(cols - old_cols);
                 hidden::write(&mut alternate, at, old_cols, &rest[..shown]);
+                // Where xterm.js cuts a line, the left half of a wide character at its new
+                // end is an empty cell.
+                let end = pos(row as i32, cols - 1);
+                if rest.len() > shown && alternate[end].wide() == Wide::Wide {
+                    alternate[end] = Square::default();
+                    alternate.row_mut(at).marks().clear_range(cols - 1, cols);
+                }
             } else {
                 keeper.keep(&mut alternate, at, rest);
                 keeps = true;
